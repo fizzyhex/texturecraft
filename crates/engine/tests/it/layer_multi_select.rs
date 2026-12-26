@@ -669,6 +669,31 @@ fn clipboard_validates_explicit_ids_and_works_without_a_selected_layer() {
 }
 
 #[test]
+fn pasting_an_effect_into_the_other_set_keeps_the_active_sets_picked_effects() {
+    let mut s = session();
+    // Active set 0: one layer with three content effects, all three picked.
+    let layer = add(&mut s, "Paint");
+    let mut add_filter = || id(execute(&mut s, "effect.add.filter", &json!({"target": "content", "filter": "invert"})).unwrap(), "effect");
+    let (a, b, c) = (add_filter(), add_filter(), add_filter());
+    // Set 1: a destination layer, added there.
+    execute(&mut s, "textureSet.select", &json!({"ts": 1})).unwrap();
+    let other = add(&mut s, "Other");
+    // Back on set 0, pick all three effects by toggling.
+    execute(&mut s, "textureSet.select", &json!({"ts": 0})).unwrap();
+    execute(&mut s, "layer.select", &json!({"layer": layer.0, "target": a.0})).unwrap();
+    execute(&mut s, "layer.select", &json!({"layer": layer.0, "target": b.0, "toggle": true})).unwrap();
+    execute(&mut s, "layer.select", &json!({"layer": layer.0, "target": c.0, "toggle": true})).unwrap();
+    assert_eq!(s.selected_effects(), [a, b, c]);
+    let target_before = s.target;
+    // Copy one effect and paste it explicitly into the other set: only that set's layer is selected.
+    execute(&mut s, "effect.copy", &json!({"effect": a.0})).unwrap();
+    execute(&mut s, "effect.paste", &json!({"layer": other.0})).unwrap();
+    assert_eq!(s.target, target_before, "the active set's target stays");
+    assert_eq!(s.selected_effects(), [a, b, c], "the complete picked-effects list stays intact");
+    assert_eq!(s.selected_layer(), Some(layer), "the active set's layer stays selected");
+}
+
+#[test]
 fn clipboard_pastes_each_selected_layer_as_an_instance_in_one_step() {
     let mut s = session();
     let [a, b, _, _] = four(&mut s);

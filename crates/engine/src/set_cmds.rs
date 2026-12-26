@@ -127,6 +127,8 @@ pub(crate) fn select_set(s: &mut Session, ts: usize) -> Result<()> {
     }
 
     s.active_set = ts;
+    // The picked effects belonged to the previous set's target.
+    s.selected_effect_group = None;
     s.target = StackTarget::Content;
     s.revision = s.revision.wrapping_add(1);
     Ok(())
