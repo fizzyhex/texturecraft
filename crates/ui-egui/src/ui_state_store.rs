@@ -137,6 +137,15 @@ impl UiStateStore {
         ui
     }
 
+    #[cfg(target_arch = "wasm32")]
+    pub(crate) fn has_separate_palette(&self) -> bool {
+        self.saved_swatches.is_some()
+    }
+
+    pub(crate) fn has_unsaved_palette(&self, ui: &UiState) -> bool {
+        ui.shared_swatches != self.palette_base
+    }
+
     /// Adopt concurrent additions in the live palette before saving, including when a write needs a retry
     pub(crate) fn save_settings(&mut self, ui: &mut UiState, storage: &mut dyn eframe::Storage, can_write_palette: bool) {
         self.save_with_access(ui, storage, MAX_FILE_BYTES, true, can_write_palette);
@@ -216,7 +225,7 @@ impl UiStateStore {
 
         let mut protected = if !can_write_palette {
             // Keep the live edit for a retry and never leak it into the legacy settings key
-            if ui.shared_swatches != self.palette_base {
+            if self.has_unsaved_palette(ui) {
                 self.warn_swatches(crate::i18n::tr(
                     "Shared swatches could not be locked in this browser. Your changes are only in this tab. Copy them before reloading. Saving will be retried.",
                 ));
@@ -968,6 +977,7 @@ pub(crate) mod tests {
             assert_eq!(restored.shared_swatches, [[0.1; 3]]);
             assert_eq!(restored.swap_views, b.swap_views);
             assert!(second.take_warning().unwrap().contains(SWATCHES_KEY));
+            assert!(second.has_unsaved_palette(&b));
             assert_eq!(b.shared_swatches, [[0.1; 3], [0.6; 3]]);
             send.send((second, b)).unwrap();
         }));
@@ -980,10 +990,11 @@ pub(crate) mod tests {
 
         assert_eq!(restored.shared_swatches, [[0.1; 3], [0.3; 3], [0.6; 3]]);
         assert_eq!(b.shared_swatches, restored.shared_swatches);
+        assert!(!second.has_unsaved_palette(&b));
     }
 
     #[test]
-    fn an_unavailable_browser_lock_keeps_legacy_colours_out_of_the_live_edit() {
+    fn an_unavailable_browser_lock_preserves_embedded_colours_and_a_local_removal() {
         let mut storage = MemoryStorage::default();
         let original = UiState { shared_swatches: vec![[0.1; 3]], ..UiState::default() };
         storage.values.insert(STORAGE_KEY.into(), serde_json::to_string(&original).unwrap());

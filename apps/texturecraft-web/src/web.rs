@@ -79,7 +79,7 @@ async fn run(canvas: web_sys::HtmlCanvasElement) -> Result<(), String> {
             Box::new(move |cc| {
                 texturecraft_ui_egui::framework::install_headless(&cc.egui_ctx);
                 let mut app = TextureCraftApp::new(cc, session);
-                app.web_runner = Some(save_runner);
+                app.web_runner = Some((save_runner, cc.egui_ctx.clone()));
                 if let Some(rs) = &cc.wgpu_render_state {
                     let backend = rs.adapter.get_info().backend;
                     log::info!("TextureCraft: wgpu backend {backend:?}");

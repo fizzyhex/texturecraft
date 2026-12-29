@@ -1029,8 +1029,10 @@ shared a palette. If removals conflict, a stale save leaves the saved palette al
 warns you to copy your unsaved colours before restarting. Desktop writers lock
 `ui.swatches.lock` while checking and replacing the palette. Browser tabs use an exclusive
 Web Lock to read, combine and save colours in turn. If the browser cannot grant a lock,
-the tab keeps local edits and warns you to copy them before reloading. Other preferences
-can still be saved. In the browser, export templates save before the palette grows. A failed template save shows a warning
+the tab keeps local edits and warns you to copy them before reloading. Pending palette
+edits also activate the browser's unsaved-changes guard. Once the palette has its own key,
+a busy lock does not delay saving other preferences. During the first transfer preferences
+wait for the same lock as the palette. Export templates save before the palette grows. A failed template save shows a warning
 and is retried on the next save.
 
 ## A fill's whole material

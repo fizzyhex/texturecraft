@@ -34,6 +34,8 @@ mod bake_report;
 mod bake_running;
 mod bake_scene;
 pub mod baking_log;
+#[cfg(target_arch = "wasm32")]
+mod browser_storage;
 mod brush_pictures;
 mod brush_sheet;
 mod brush_stroke_preview;
@@ -103,8 +105,6 @@ mod layer_toolbar;
 mod linear_channels;
 mod panel_pick;
 // PLAN: ly.A3 names `layers_panel::thumbs` (layers-w3) in place of `layer_panel.rs`; the sheet's module list omits the line.
-#[cfg(target_arch = "wasm32")]
-mod browser_storage;
 mod layers_panel;
 mod layout_dialog;
 mod levels_display;
@@ -408,7 +408,7 @@ pub struct TextureCraftApp {
     ui_store: ui_state_store::UiStateStore,
     /// Reborrow the live palette inside the browser's exclusive lock callback
     #[cfg(target_arch = "wasm32")]
-    pub web_runner: Option<eframe::WebRunner>,
+    pub web_runner: Option<(eframe::WebRunner, egui::Context)>,
     pub gpu: Option<gpu::GpuLink>,
     /// The requests of the `--control` server (or the web page), answered by `control::poll`.
     pub control: Option<craft::automation::ControlChannel>,
@@ -1026,13 +1026,14 @@ impl TextureCraftApp {
         }
     }
 
-    fn save_settings(&mut self, storage: &mut dyn eframe::Storage, can_write_palette: bool) {
+    fn save_settings(&mut self, storage: &mut dyn eframe::Storage, can_write_palette: bool, templates_saved: bool) {
         self.ui.tool_settings = texturecraft_engine::ToolSettings::of(&self.session.tool);
-        // Give edited templates first use of the shared browser quota.
-        let templates_saved = export_templates::save_library(self, storage);
         self.ui_store.save_settings(&mut self.ui, storage, can_write_palette);
         self.report_ui_storage_warning();
-        // The settings may have shrunk or dropped a legacy entry.
+        #[cfg(target_arch = "wasm32")]
+        web_files::sync_unsaved_palette(self);
+
+        // The settings may have shrunk or dropped a legacy entry
         if !templates_saved && !export_templates::save_library(self, storage) {
             let warning = i18n::tr(
                 "Export templates could not be saved. Check browser storage permissions and free space before closing this tab. Saving will be retried.",
@@ -1762,13 +1763,16 @@ impl eframe::App for TextureCraftApp {
     }
 
     fn save(&mut self, storage: &mut dyn eframe::Storage) {
+        // Templates get first use of the quota even while another tab owns the lock
+        let templates_saved = export_templates::save_library(self, storage);
         #[cfg(target_arch = "wasm32")]
-        if let Some(runner) = self.web_runner.clone() {
-            browser_storage::request_save(runner);
+        if let Some((runner, ctx)) = self.web_runner.clone() {
+            web_files::sync_unsaved_palette(self);
+            browser_storage::request_save(runner, ctx, self.ui_store.has_separate_palette(), templates_saved);
             return;
         }
 
-        self.save_settings(storage, !cfg!(target_arch = "wasm32"));
+        self.save_settings(storage, !cfg!(target_arch = "wasm32"), templates_saved);
     }
 
     fn logic(&mut self, ctx: &egui::Context, _frame: &mut eframe::Frame) {

@@ -221,9 +221,15 @@ pub(crate) fn color_bar(
         Some(SwatchEdit::Remove(index)) => {
             app.run("swatch.remove", json!({"index": index}));
         }
-        Some(SwatchEdit::AddShared(color)) => app.ui.shared_swatches.push(color),
+        Some(SwatchEdit::AddShared(color)) => {
+            app.ui.shared_swatches.push(color);
+            #[cfg(target_arch = "wasm32")]
+            crate::web_files::sync_unsaved_palette(app);
+        }
         Some(SwatchEdit::RemoveShared(index)) if index < app.ui.shared_swatches.len() => {
             app.ui.shared_swatches.remove(index);
+            #[cfg(target_arch = "wasm32")]
+            crate::web_files::sync_unsaved_palette(app);
         }
         Some(SwatchEdit::RemoveShared(_)) | None => {}
     }
