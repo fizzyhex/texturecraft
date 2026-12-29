@@ -2,7 +2,7 @@
 //! clipboard: it holds a layer or an effect.
 
 use serde_json::{Value, json};
-use texturecraft_core::{EffectKind, LayerId, Mask, MaskBackground};
+use texturecraft_core::{Effect, EffectKind, LayerId, Mask, MaskBackground, Source};
 
 use crate::commands::{CommandSpec, bad, has_layer, layer_param, strp};
 use crate::layer_ops::{empty_texel, fit};
@@ -61,6 +61,18 @@ fn cut(s: &mut Session, p: &Value) -> Result<Value> {
     Ok(json!({ "cut": first.0 }))
 }
 
+/// Check both the effect's own sources and named filter inputs before editing either stack.
+pub(crate) fn check_anchors(s: &Session, cmd: &str, layer: LayerId, effect: &Effect) -> Result<()> {
+    let input_anchors = effect.inputs.values().filter_map(|source| match source {
+        Source::Anchor { anchor, channel, .. } => Some((*anchor, *channel)),
+        _ => None,
+    });
+    for (anchor, channel) in effect.kind.anchors_read().into_iter().chain(input_anchors) {
+        anchor_source(s, cmd, layer, anchor, channel)?;
+    }
+    Ok(())
+}
+
 fn paste(session: &mut Session, params: &Value) -> Result<Value> {
     const CMD: &str = "effect.paste";
     let (copied, first) = session.clipboard.clone().ok_or_else(|| bad(CMD, "the clipboard holds no effect"))?;
@@ -106,8 +118,8 @@ fn paste(session: &mut Session, params: &Value) -> Result<Value> {
     }
 
     // Each anchor point the effect reads must be below its new layer
-    for (anchor, channel) in effects.iter().flat_map(|effect| effect.kind.anchors_read()) {
-        anchor_source(session, CMD, owner, anchor, channel)?;
+    for effect in &effects {
+        check_anchors(session, CMD, owner, effect)?;
     }
 
     let (set, _, _) = session.doc.project.locate(owner).ok_or_else(|| bad(CMD, "the layer is not in a stack"))?;

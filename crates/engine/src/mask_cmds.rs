@@ -1426,12 +1426,18 @@ fn move_effect(s: &mut Session, p: &Value) -> Result<Value> {
     let ids = crate::effect_selection::batch(s, p, CMD)?;
     let first = *ids.first().ok_or_else(|| bad(CMD, "no effect selected"))?;
     let index = u64p(p, "index").ok_or_else(|| bad(CMD, "`index` is required"))?;
-    s.edit("Move effect", |s| {
+    s.edit_if_changed("Move effect", s.merge_edits, |s| {
         let (list, _) = stack_of(&mut s.doc.project, first).ok_or_else(|| bad(CMD, "no such effect"))?;
+        let to = usize::try_from(index).unwrap_or(usize::MAX).min(list.len().saturating_sub(ids.len()));
+
+        // A contiguous selection may already be at its destination
+        if list.iter().skip(to).take(ids.len()).map(|e| e.id).eq(ids.iter().copied()) {
+            return Ok(((), false));
+        }
+
         let block: Vec<_> = list.extract_if(.., |e| ids.contains(&e.id)).collect();
-        let to = usize::try_from(index).unwrap_or(usize::MAX).min(list.len());
         list.splice(to..to, block);
-        Ok(())
+        Ok(((), true))
     })?;
     Ok(Value::Null)
 }

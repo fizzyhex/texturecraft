@@ -2,12 +2,10 @@
 //! clipboard is its own, so a copied mask never pastes as a layer or an effect.
 
 use serde_json::{Value, json};
-use texturecraft_core::Source;
 
 use crate::commands::{CommandSpec, bad, has_layer, layer_param};
 use crate::copied_mask::CopiedMask;
 use crate::layer_ops::fit;
-use crate::mask_cmds::anchor_source;
 use crate::session::StackTarget;
 use crate::{EngineError, Result, Session, cmd};
 
@@ -63,13 +61,7 @@ fn paste(s: &mut Session, p: &Value) -> Result<Value> {
 
     // Each anchor point the mask reads must be below its new layer, and each image it reads loaded
     for effect in &copied.mask.effects {
-        let input_anchors = effect.inputs.values().filter_map(|source| match source {
-            Source::Anchor { anchor, channel, .. } => Some((*anchor, *channel)),
-            _ => None,
-        });
-        for (anchor, channel) in effect.kind.anchors_read().into_iter().chain(input_anchors) {
-            anchor_source(s, CMD, layer, anchor, channel)?;
-        }
+        crate::effect_clipboard::check_anchors(s, CMD, layer, effect)?;
 
         if let Some(missing) = effect.images_read().find(|name| !s.images.contains_key(*name)) {
             return Err(bad(CMD, format!("no image resource `{missing}` (the copied mask reads it; import it first)")));

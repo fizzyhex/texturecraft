@@ -615,6 +615,8 @@ fn mask_effect_selection_steps_cuts_and_pastes_in_application_order() {
     let depth = s.history_labels().len();
     execute(&mut s, "effect.moveUp", &Value::Null).unwrap();
     assert_eq!(order(&s), ["B", "A", "C"]);
+    execute(&mut s, "effect.move", &json!({"index": 1})).unwrap();
+    assert_eq!(s.history_labels().len(), depth + 1);
     assert_eq!(execute(&mut s, "effect.moveUp", &Value::Null).unwrap()["moved"], false);
     assert_eq!(s.history_labels().len(), depth + 1);
     assert!(execute(&mut s, "effect.remove", &json!({"effect":"bad"})).is_err());
@@ -705,4 +707,25 @@ fn clipboard_pastes_each_selected_layer_as_an_instance_in_one_step() {
     let sources = s.selected_layers().iter().map(|id| s.doc.project.layers[id].instance_source()).collect::<Vec<_>>();
     assert_eq!(sources, [Some(folder), Some(a)]);
     assert_eq!(s.history_labels().len(), depth + 1);
+}
+
+#[test]
+fn pasting_a_selection_checks_the_inactive_filters_input_before_editing() {
+    let mut s = session();
+    let low = add(&mut s, "Below");
+    let anchor = id(execute(&mut s, "effect.add.anchor", &Value::Null).unwrap(), "effect");
+    let high = add(&mut s, "Above");
+    let reader = id(execute(&mut s, "effect.add.filter", &json!({"target":"content","filter":"bevelSmooth"})).unwrap(), "effect");
+    execute(&mut s, "layer.fill.set", &json!({"effect":reader.0,"input":"distanceMap","anchor":anchor.0,"anchorChannel":"roughness"})).unwrap();
+    let other = id(execute(&mut s, "effect.add.filter", &json!({"target":"content","filter":"invert"})).unwrap(), "effect");
+    execute(&mut s, "layer.select", &json!({"layer":high.0,"target":reader.0})).unwrap();
+    execute(&mut s, "layer.select", &json!({"layer":high.0,"target":other.0,"toggle":true})).unwrap();
+    assert_eq!(s.selected_effects(), [reader, other]);
+
+    execute(&mut s, "effect.copy", &Value::Null).unwrap();
+    let depth = s.history_labels().len();
+
+    assert!(execute(&mut s, "effect.paste", &json!({"layer":low.0,"target":"content"})).is_err());
+    assert_eq!(s.history_labels().len(), depth);
+    execute(&mut s, "effect.paste", &json!({"layer":high.0,"target":"content"})).unwrap();
 }
