@@ -103,6 +103,8 @@ mod layer_toolbar;
 mod linear_channels;
 mod panel_pick;
 // PLAN: ly.A3 names `layers_panel::thumbs` (layers-w3) in place of `layer_panel.rs`; the sheet's module list omits the line.
+#[cfg(target_arch = "wasm32")]
+mod browser_storage;
 mod layers_panel;
 mod layout_dialog;
 mod levels_display;
@@ -404,6 +406,9 @@ pub struct TextureCraftApp {
     pub ui: UiState,
     /// Where `ui` is saved between runs
     ui_store: ui_state_store::UiStateStore,
+    /// Reborrow the live palette inside the browser's exclusive lock callback
+    #[cfg(target_arch = "wasm32")]
+    pub web_runner: Option<eframe::WebRunner>,
     pub gpu: Option<gpu::GpuLink>,
     /// The requests of the `--control` server (or the web page), answered by `control::poll`.
     pub control: Option<craft::automation::ControlChannel>,
@@ -711,6 +716,8 @@ impl TextureCraftApp {
             viewport_mesh_bounds: viewport_mesh_bounds::ViewportMeshBounds::default(),
             ui,
             ui_store,
+            #[cfg(target_arch = "wasm32")]
+            web_runner: None,
             gpu,
             control: None,
             #[cfg(not(target_arch = "wasm32"))]
@@ -1016,6 +1023,24 @@ impl TextureCraftApp {
             }
         } else if self.session.camera != before || sets_camera(id) {
             self.camera_glide = None;
+        }
+    }
+
+    fn save_settings(&mut self, storage: &mut dyn eframe::Storage, can_write_palette: bool) {
+        self.ui.tool_settings = texturecraft_engine::ToolSettings::of(&self.session.tool);
+        // Give edited templates first use of the shared browser quota.
+        let templates_saved = export_templates::save_library(self, storage);
+        self.ui_store.save_settings(&mut self.ui, storage, can_write_palette);
+        self.report_ui_storage_warning();
+        // The settings may have shrunk or dropped a legacy entry.
+        if !templates_saved && !export_templates::save_library(self, storage) {
+            let warning = i18n::tr(
+                "Export templates could not be saved. Check browser storage permissions and free space before closing this tab. Saving will be retried.",
+            );
+            if !self.notices.shown().iter().any(|toast| toast.text == warning) {
+                self.session.log.warn("UI", warning);
+                self.toast_sticky(warning);
+            }
         }
     }
 
@@ -1731,22 +1756,19 @@ impl eframe::App for TextureCraftApp {
         std::time::Duration::from_secs(if cfg!(target_arch = "wasm32") { 5 } else { 30 })
     }
 
+    #[cfg(target_arch = "wasm32")]
+    fn as_any_mut(&mut self) -> Option<&mut dyn std::any::Any> {
+        Some(self)
+    }
+
     fn save(&mut self, storage: &mut dyn eframe::Storage) {
-        self.ui.tool_settings = texturecraft_engine::ToolSettings::of(&self.session.tool);
-        // Give edited templates first use of the shared browser quota.
-        let templates_saved = export_templates::save_library(self, storage);
-        self.ui_store.save_live(&mut self.ui, storage);
-        self.report_ui_storage_warning();
-        // The settings may have shrunk or dropped a legacy entry.
-        if !templates_saved && !export_templates::save_library(self, storage) {
-            let warning = i18n::tr(
-                "Export templates could not be saved. Check browser storage permissions and free space before closing this tab. Saving will be retried.",
-            );
-            if !self.notices.shown().iter().any(|toast| toast.text == warning) {
-                self.session.log.warn("UI", warning);
-                self.toast_sticky(warning);
-            }
+        #[cfg(target_arch = "wasm32")]
+        if let Some(runner) = self.web_runner.clone() {
+            browser_storage::request_save(runner);
+            return;
         }
+
+        self.save_settings(storage, !cfg!(target_arch = "wasm32"));
     }
 
     fn logic(&mut self, ctx: &egui::Context, _frame: &mut eframe::Frame) {

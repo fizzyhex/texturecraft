@@ -1027,9 +1027,10 @@ stay intact. While another window holds the palette lock, edits stay in memory p
 Saving combines additions made in two desktop windows or browser tabs since they last
 shared a palette. If removals conflict, a stale save leaves the saved palette alone and
 warns you to copy your unsaved colours before restarting. Desktop writers lock
-`ui.swatches.lock` while checking and replacing the palette. Browser storage has no atomic
-compare-and-set, so avoid saving in both tabs at exactly the same time. In the browser,
-export templates save before the palette grows. A failed template save shows a warning
+`ui.swatches.lock` while checking and replacing the palette. Browser tabs use an exclusive
+Web Lock to read, combine and save colours in turn. If the browser cannot grant a lock,
+the tab keeps local edits and warns you to copy them before reloading. Other preferences
+can still be saved. In the browser, export templates save before the palette grows. A failed template save shows a warning
 and is retried on the next save.
 
 ## A fill's whole material

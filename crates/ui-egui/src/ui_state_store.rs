@@ -138,8 +138,13 @@ impl UiStateStore {
     }
 
     /// Adopt concurrent additions in the live palette before saving, including when a write needs a retry
-    pub(crate) fn save_live(&mut self, ui: &mut UiState, storage: &mut dyn eframe::Storage) {
-        self.save_with_limit(ui, storage, MAX_FILE_BYTES, true);
+    pub(crate) fn save_settings(&mut self, ui: &mut UiState, storage: &mut dyn eframe::Storage, can_write_palette: bool) {
+        self.save_with_access(ui, storage, MAX_FILE_BYTES, true, can_write_palette);
+    }
+
+    #[cfg(test)]
+    fn save_live(&mut self, ui: &mut UiState, storage: &mut dyn eframe::Storage) {
+        self.save_settings(ui, storage, true);
     }
 
     /// Return the embedded colours to protect if another window made a conflicting edit.
@@ -200,11 +205,35 @@ impl UiStateStore {
     }
 
     fn save_with_limit(&mut self, ui: &mut UiState, storage: &mut dyn eframe::Storage, limit: u64, live: bool) {
+        // A web snapshot outside the Web Locks callback has no write permission
+        self.save_with_access(ui, storage, limit, live, !cfg!(target_arch = "wasm32"));
+    }
+
+    fn save_with_access(&mut self, ui: &mut UiState, storage: &mut dyn eframe::Storage, limit: u64, live: bool, can_write_palette: bool) {
         if self.frozen {
             return;
         }
 
-        let mut protected = if self.swatches_unreadable { None } else { self.merge_additions(&mut ui.shared_swatches, storage, live) };
+        let mut protected = if !can_write_palette {
+            // Keep the live edit for a retry and never leak it into the legacy settings key
+            if ui.shared_swatches != self.palette_base {
+                self.warn_swatches(crate::i18n::tr(
+                    "Shared swatches could not be locked in this browser. Your changes are only in this tab. Copy them before reloading. Saving will be retried.",
+                ));
+            }
+
+            // An earlier version may have left the only saved copy embedded in settings
+            let embedded = storage
+                .get_string(STORAGE_KEY)
+                .filter(|text| text.len() as u64 <= limit)
+                .and_then(|text| decode_json_ui(text.as_bytes()))
+                .map_or_else(|| self.palette_base.clone(), |saved| saved.shared_swatches);
+            Some(embedded)
+        } else if self.swatches_unreadable {
+            None
+        } else {
+            self.merge_additions(&mut ui.shared_swatches, storage, live)
+        };
         let palette_saved = if protected.is_some() || self.swatches_unreadable {
             false
         } else {
@@ -916,6 +945,61 @@ pub(crate) mod tests {
     fn desktop_keeps_unsaved_edits_after_a_conflicting_first_migration() {
         let folder = tempfile::tempdir().unwrap();
         conflicting_first_migration(Some(folder.path().join("ui.json")));
+    }
+
+    #[test]
+    fn browser_tab_denied_a_lock_between_compare_and_write_retains_its_edit() {
+        let mut storage = MemoryStorage::default();
+        let mut first = UiStateStore::default();
+        let mut a = UiState { shared_swatches: vec![[0.1; 3]], ..UiState::default() };
+        first.save_settings(&mut a, &mut storage, true);
+        let mut second = UiStateStore::default();
+        let mut b = second.load(Some(&storage)).unwrap();
+        a.shared_swatches.push([0.3; 3]);
+        b.shared_swatches.push([0.6; 3]);
+        b.swap_views = !a.swap_views;
+
+        // Start the competing save after the first tab's last comparison but before its write
+        let (send, receive) = std::sync::mpsc::channel();
+        storage.before_palette_write = Some(Box::new(move |storage| {
+            second.save_settings(&mut b, storage, false);
+            let restored = UiStateStore::default().load(Some(storage)).unwrap();
+
+            assert_eq!(restored.shared_swatches, [[0.1; 3]]);
+            assert_eq!(restored.swap_views, b.swap_views);
+            assert!(second.take_warning().unwrap().contains(SWATCHES_KEY));
+            assert_eq!(b.shared_swatches, [[0.1; 3], [0.6; 3]]);
+            send.send((second, b)).unwrap();
+        }));
+        first.save_settings(&mut a, &mut storage, true);
+
+        // Once the second tab has the lock, it must read the winner before publishing
+        let (mut second, mut b) = receive.try_recv().unwrap();
+        second.save_settings(&mut b, &mut storage, true);
+        let restored = UiStateStore::default().load(Some(&storage)).unwrap();
+
+        assert_eq!(restored.shared_swatches, [[0.1; 3], [0.3; 3], [0.6; 3]]);
+        assert_eq!(b.shared_swatches, restored.shared_swatches);
+    }
+
+    #[test]
+    fn an_unavailable_browser_lock_keeps_legacy_colours_out_of_the_live_edit() {
+        let mut storage = MemoryStorage::default();
+        let original = UiState { shared_swatches: vec![[0.1; 3]], ..UiState::default() };
+        storage.values.insert(STORAGE_KEY.into(), serde_json::to_string(&original).unwrap());
+        let mut store = UiStateStore::default();
+        let mut local = store.load(Some(&storage)).unwrap();
+        local.shared_swatches.clear();
+        local.swap_views = !original.swap_views;
+
+        store.save_settings(&mut local, &mut storage, false);
+        let restored = UiStateStore::default().load(Some(&storage)).unwrap();
+
+        assert!(!storage.values.contains_key(SWATCHES_KEY));
+        assert_eq!(restored.shared_swatches, original.shared_swatches);
+        assert!(local.shared_swatches.is_empty());
+        assert_eq!(restored.swap_views, local.swap_views);
+        assert!(store.take_warning().is_some());
     }
 
     #[test]

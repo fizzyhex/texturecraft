@@ -1,9 +1,12 @@
+type BeforePaletteWrite = Box<dyn FnOnce(&mut MemoryStorage)>;
+
 /// eframe's storage held in memory
 #[derive(Default)]
 pub(crate) struct MemoryStorage {
     pub(crate) values: std::collections::HashMap<String, String>,
     pub(crate) rejected_key: Option<&'static str>,
     pub(crate) quota: Option<usize>,
+    pub(crate) before_palette_write: Option<BeforePaletteWrite>,
 }
 
 impl eframe::Storage for MemoryStorage {
@@ -20,6 +23,12 @@ impl eframe::Storage for MemoryStorage {
             if used + value.len() > limit {
                 return;
             }
+        }
+
+        if key == super::SWATCHES_KEY
+            && let Some(interleave) = self.before_palette_write.take()
+        {
+            interleave(self);
         }
 
         self.values.insert(key.to_owned(), value);
