@@ -26,7 +26,14 @@ fn panel(panel: Option<crate::docking::Panel>) -> Harness<'static, TextureCraftA
 
 fn drag_right(h: &mut Harness<'_, TextureCraftApp>, label: &str) {
     let field = h.get_by_role_and_label(Role::Slider, label);
-    if !field.accesskit_node().is_disabled() {
+    if field.accesskit_node().is_disabled() {
+        let pos = field.rect().lerp_inside(egui::vec2(0.75, 0.5));
+        h.event(egui::Event::PointerMoved(pos));
+        for pressed in [true, false] {
+            h.event(egui::Event::PointerButton { pos, button: egui::PointerButton::Primary, pressed, modifiers: egui::Modifiers::NONE });
+            h.run_steps(2);
+        }
+    } else {
         field.focus();
         h.run_steps(2);
         h.key_press(egui::Key::End);
@@ -41,6 +48,8 @@ fn rendering_leaves_the_paint_view_untouched_and_explains_inactive_controls() {
     for (role, label) in [
         (Role::ComboBox, "View mode"),
         (Role::CheckBox, "Cast shadows"),
+        (Role::ComboBox, "Computation mode"),
+        (Role::SpinButton, "Shadows opacity"),
         (Role::CheckBox, "Show mesh wireframe"),
         (Role::CheckBox, "Temporal anti-aliasing (refines the 3D view while it is still)"),
         (Role::CheckBox, "Display solo view without lighting (unlit)"),
@@ -60,7 +69,7 @@ fn rendering_leaves_the_paint_view_untouched_and_explains_inactive_controls() {
     h.run_steps(10);
     assert!(h.query_by_label("The path tracer does not use this viewport setting").is_some());
     let before = h.state().session.doc.project.display.clone();
-    for label in ["Environment Blur", "Wireframe opacity"] {
+    for label in ["Environment Blur", "Shadows opacity", "Wireframe opacity"] {
         assert!(h.get_by_role_and_label(Role::Slider, label).accesskit_node().is_disabled(), "{label}");
         drag_right(&mut h, label);
     }

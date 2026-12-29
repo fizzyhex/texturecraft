@@ -108,15 +108,15 @@ fn slider(ui: &mut Ui, label: &'static str, shown: f32, range: RangeInclusive<f6
 }
 
 /// A percent row over a fraction (0..1) shown as 0..100: the edited fraction
-fn percent(ui: &mut Ui, label: &'static str, fraction: f32, enabled: bool) -> Option<f32> {
+fn percent(ui: &mut Ui, label: &'static str, fraction: f32, enabled: bool, tip: Option<TooltipSpec>) -> Option<f32> {
     let mut value = f64::from(fraction) * 100.0;
     let mut field = SliderField::new(tr(label), Bind::bound(&mut value), 0.0..=100.0)
         .unit_kind(UnitKind::Percent)
         .typed_decimals(0)
         .field_decimals(FieldDecimals::Fixed(0))
         .enabled(enabled);
-    if !enabled && label == "Environment Blur" {
-        field = field.tooltip(viewport_hint());
+    if let Some(tip) = tip {
+        field = field.tooltip(tip);
     }
     field.show(ui).value().map(|edited| (*edited / 100.0).clamp(0.0, 1.0) as f32)
 }
@@ -134,8 +134,19 @@ fn checkbox(ui: &mut Ui, label: &'static str, on: bool, enabled: bool, tip: Opti
 }
 
 /// A choice row over `entries`: the picked value
-fn choice<T: craft::behavior::Value + 'static>(ui: &mut Ui, label: &'static str, current: T, entries: &[Entry<T>], enabled: bool) -> Option<T> {
-    Select::new(tr(label), Bind::given(current), entries).enabled(enabled).show(ui).events.committed().cloned()
+fn choice<T: craft::behavior::Value + 'static>(
+    ui: &mut Ui,
+    label: &'static str,
+    current: T,
+    entries: &[Entry<T>],
+    enabled: bool,
+    tip: Option<TooltipSpec>,
+) -> Option<T> {
+    let mut field = Select::new(tr(label), Bind::given(current), entries).enabled(enabled);
+    if let Some(tip) = tip {
+        field = field.tooltip(tip);
+    }
+    field.show(ui).events.committed().cloned()
 }
 
 /// Environment and Shadows, greyed while a mesh map shows (it ignores lighting); true when Import HDR was picked
@@ -156,13 +167,13 @@ fn environment(app: &mut TextureCraftApp, ui: &mut Ui) -> bool {
             let auto = [Entry::new(0_u8, tr("Auto").to_owned())];
             let _ = Select::new(tr("Environment map color space"), Bind::given(0_u8), &auto).enabled(false).tooltip(unavailable()).show(ui);
 
-            if let Some(opacity) = percent(ui, "Environment Opacity", display.env_opacity, true) {
+            if let Some(opacity) = percent(ui, "Environment Opacity", display.env_opacity, true, None) {
                 set(app, json!({"opacity": opacity}));
             }
             if let Some(exposure) = slider(ui, "Environment Exposure (EV)", display.env_exposure, -10.0..=10.0, 2, true, None) {
                 set(app, json!({"exposure": exposure}));
             }
-            if let Some(blur) = percent(ui, "Environment Blur", display.env_blur, viewport) {
+            if let Some(blur) = percent(ui, "Environment Blur", display.env_blur, viewport, (!viewport).then(viewport_hint)) {
                 set(app, json!({"blur": blur}));
             }
             if let Some(rotation) = slider(ui, "Environment Rotation", display.env_rotation, 0.0..=360.0, 0, true, None) {
@@ -170,7 +181,7 @@ fn environment(app: &mut TextureCraftApp, ui: &mut Ui) -> bool {
             }
             let alignments: Vec<Entry<EnvAlignment>> =
                 EnvAlignment::ALL.into_iter().map(|alignment| Entry::new(alignment, tr(alignment.label()).to_owned())).collect();
-            if let Some(alignment) = choice(ui, "Environment Alignment", display.env_alignment, &alignments, true) {
+            if let Some(alignment) = choice(ui, "Environment Alignment", display.env_alignment, &alignments, true, None) {
                 set(app, json!({"alignment": alignment.id()}));
             }
         });
@@ -182,10 +193,10 @@ fn environment(app: &mut TextureCraftApp, ui: &mut Ui) -> bool {
             }
             // The shadow settings work only while shadows are on
             let modes: Vec<Entry<ShadowMode>> = ShadowMode::ALL.into_iter().map(|mode| Entry::new(mode, tr(mode.label()).to_owned())).collect();
-            if let Some(mode) = choice(ui, "Computation mode", display.shadow_mode, &modes, viewport && display.shadows) {
+            if let Some(mode) = choice(ui, "Computation mode", display.shadow_mode, &modes, viewport && display.shadows, (!viewport).then(viewport_hint)) {
                 set(app, json!({"shadowMode": mode.id()}));
             }
-            if let Some(opacity) = percent(ui, "Shadows opacity", display.shadow_opacity, viewport && display.shadows) {
+            if let Some(opacity) = percent(ui, "Shadows opacity", display.shadow_opacity, viewport && display.shadows, (!viewport).then(viewport_hint)) {
                 set(app, json!({"shadowOpacity": opacity}));
             }
         });
@@ -201,7 +212,7 @@ fn camera(app: &mut TextureCraftApp, ui: &mut Ui) {
     presets.extend(app.session.doc.project.cameras.iter().enumerate().map(|(index, camera)| Entry::new(Some(index), camera.name.clone())));
     let (mut picked, mut restore) = (None, false);
     let _ = Row::new().show(ui, |ui, _| {
-        picked = choice(ui, "Preset", current, &presets, true);
+        picked = choice(ui, "Preset", current, &presets, true, None);
         // Back to the preset's own view, after orbiting away from it
         restore |= Button::new(tr("Restore")).tooltip(tr("Return to the preset's view")).show(ui).clicked();
     });
@@ -220,7 +231,7 @@ fn camera(app: &mut TextureCraftApp, ui: &mut Ui) {
         app.run("camera.set", json!({"ortho": ortho}));
     }
     let tones = [Entry::new(ToneMapping::Linear, tr("Linear").to_owned()), Entry::new(ToneMapping::AcesFilmic, tr("ACES filmic").to_owned())];
-    if let Some(tone) = choice(ui, "Tone mapping", display.tone_mapping, &tones, true) {
+    if let Some(tone) = choice(ui, "Tone mapping", display.tone_mapping, &tones, true, None) {
         let id = match tone {
             ToneMapping::Linear => "linear",
             ToneMapping::AcesFilmic => "aces",
