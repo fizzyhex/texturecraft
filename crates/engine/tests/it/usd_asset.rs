@@ -283,7 +283,8 @@ fn the_tiles_of_a_uv_tiled_set_are_read_through_one_udim_name() {
 
 #[test]
 fn a_tile_name_collision_never_binds_another_maps_pixels() {
-    let mut s = Session::new_project("t", primitives::udim_plane(), "builtin:udim_plane", None, 128).unwrap();
+    let mut s =
+        Session::new_project("t", primitives::builtin("udim_plane").expect("the UDIM plane is a built-in primitive"), "builtin:udim_plane", None, 128).unwrap();
     let dir = temp("partial-name-clash");
     for (tile, name) in [(1001, "Sleeve"), (1002, "Body")] {
         execute(&mut s, "textureSet.tile.details", &json!({"tile": tile, "name": name})).unwrap();
