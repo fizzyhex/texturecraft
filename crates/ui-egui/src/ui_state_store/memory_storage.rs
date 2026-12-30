@@ -1,5 +1,9 @@
 type BeforePaletteWrite = Box<dyn FnOnce(&mut MemoryStorage)>;
 
+/// eframe storage key of the shared palette, mirroring `ui_state_store::SWATCHES_KEY`;
+/// this file is also included by standalone tests through `#[path]`, where `super::` has no such key
+const SWATCHES_KEY: &str = "ui.swatches.json";
+
 /// eframe's storage held in memory
 #[derive(Default)]
 pub(crate) struct MemoryStorage {
@@ -25,7 +29,7 @@ impl eframe::Storage for MemoryStorage {
             }
         }
 
-        if key == super::SWATCHES_KEY
+        if key == SWATCHES_KEY
             && let Some(interleave) = self.before_palette_write.take()
         {
             interleave(self);
