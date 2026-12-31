@@ -114,8 +114,9 @@ composited on their own, and the exported normal derived from height with the do
 differences) at the measured slope, laid onto the baked normal before the normal channel. A graph or an image a fill
 reads smaller than it is stored is averaged from nine reads a third of the texel apart, colours in linear light
 (`compose::minify`, and the same in the shaders); an image laid 1:1 over the texture set, and every one in a document
-older than format 55, is read once on the level of its texel. Such a project is
-composited without the stack cache below the edited layer (it keeps no coverage).
+older than format 55, is read once on the level of its texel. An image in a normal
+channel is read with green pointing down, as a graph's normal output is. Such a project is composited without the
+stack cache below the edited layer (it keeps no coverage).
 
 ## Locked layers and imported projects
 

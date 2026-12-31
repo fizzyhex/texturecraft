@@ -1,6 +1,8 @@
 //! Stacks built from synthetic models.
 
-use texturecraft_core::{BlendMode, Channel, ChannelFormat, EffectKind, Fidelity, GeometryMask, LayerKind, MaskBackground, SafetyFlagKind, Source};
+use texturecraft_core::{
+    BlendMode, Channel, ChannelFormat, EffectKind, Fidelity, GeometryMask, LayerKind, MaskBackground, NormalFormat, SafetyFlagKind, Source,
+};
 use texturecraft_import_reader::model::{
     BitmapSource, ChannelBlending, ChannelMask, EffectGroup, EffectHeader, FillEffect, FillPlacement, GeometryMaskKind, LayerKind as ProjectLayerKind,
     Levels as ProjectLevels, LevelsEffect, MaskInitial, PaintEffect, PaintTool, Procedural, ProceduralSource, ProjectBlendMode, ProjectEffect,
@@ -9,12 +11,14 @@ use texturecraft_import_reader::model::{
 
 use super::*;
 use crate::channels::SetChannels;
+use crate::image::Rgba;
 use crate::options::ImportOptions;
 use crate::resources::ProjectImages;
 
 const BASE: u64 = 1;
 const HEIGHT: u64 = 2;
 const ROUGH: u64 = 128;
+const NORMAL: u64 = 1 << 22;
 /// The file's code for the pass-through blend.
 const PASSTHROUGH: u64 = 25;
 
@@ -23,6 +27,7 @@ fn channels() -> SetChannels {
     c.declare(Channel::BaseColor, ChannelFormat::Srgb8);
     c.declare(Channel::Height, ChannelFormat::L16F);
     c.declare(Channel::Roughness, ChannelFormat::L8);
+    c.declare(Channel::Normal, ChannelFormat::Rgb16F);
     c
 }
 
@@ -119,14 +124,17 @@ fn set(layers: Vec<ProjectLayer>) -> ProjectTextureSet {
 }
 
 fn build(layers: Vec<ProjectLayer>) -> ImportedStack {
+    build_with_images(layers, &ProjectImages::none())
+}
+
+fn build_with_images(layers: Vec<ProjectLayer>, images: &ProjectImages) -> ImportedStack {
     let channels = channels();
-    let images = ProjectImages::none();
     let options = ImportOptions::default();
     let parts = ["Body".to_string(), "Eyes".to_string()];
     let input = SetInput {
         format_version: 81,
         channels: &channels,
-        images: &images,
+        images,
         mesh_maps: &[],
         parts: &parts,
         options: &options,
@@ -503,6 +511,24 @@ fn geometry_masks_list_included_parts_and_unknown_blends_are_flagged() {
     let r = &stack.reports[&ours.id];
     assert!(r.flags.iter().any(|f| f.kind == SafetyFlagKind::Guessed), "{:?}", r.flags);
     assert_eq!(r.fidelity, Fidelity::Approximated);
+}
+
+#[test]
+fn a_bitmap_fill_reads_a_normal_map_with_green_down() {
+    let images = ProjectImages::none();
+    images.drawn("relief", "Relief", || Ok(Rgba::solid(4, 4, [0.5, 0.8, 0.9, 1.0]))).unwrap();
+    let bitmap = |channel| ProjectSource::Bitmap(BitmapSource { uid: None, channels: ChannelMask(channel), url: "drawn:relief".into() });
+
+    let content = vec![fill(2, BASE | NORMAL, vec![bitmap(BASE), bitmap(NORMAL)], vec![blend(BASE | NORMAL, 2, 1.0)])];
+    let stack = build_with_images(vec![layer(1, "Relief", ProjectLayerKind::Fill, content)], &images);
+
+    let LayerKind::Fill(relief) = &by_name(&stack, "Relief").kind else { panic!("fill layer expected") };
+    let format_of = |channel| match relief.sources.get(&channel) {
+        Some(Source::Image { normal_format, .. }) => *normal_format,
+        other => panic!("image expected: {other:?}"),
+    };
+    assert_eq!(format_of(Channel::Normal), NormalFormat::DirectX);
+    assert_eq!(format_of(Channel::BaseColor), NormalFormat::OpenGl, "only a normal map has a green to turn");
 }
 
 #[test]
