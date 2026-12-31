@@ -5,6 +5,7 @@ use texturecraft_import_reader::model::{
     BitmapSource, ChannelBlending, ChannelMask, EffectGroup, EffectHeader, FillEffect, FillPlacement, GeometryMaskKind, LayerKind as ProjectLayerKind,
     Levels as ProjectLevels, LevelsEffect, MaskInitial, PaintEffect, PaintTool, Procedural, ProceduralSource, ProjectBlendMode, ProjectEffect,
     ProjectGeometryMask, ProjectLayer, ProjectMask, ProjectSource, ProjectStroke, ProjectTextureSet, RawEntry, ReferenceSource, StrokeView, UniformSource,
+    UvSizing,
 };
 
 use super::*;
@@ -133,6 +134,7 @@ fn build(layers: Vec<ProjectLayer>) -> ImportedStack {
         replay: false,
         graphs: None,
         geometry: None,
+        uv_length: None,
         resolution: 256,
         layers_done: None,
         text: None,
@@ -535,6 +537,7 @@ fn build_replaying(layers: Vec<ProjectLayer>) -> ImportedStack {
         replay: true,
         graphs: None,
         geometry: None,
+        uv_length: None,
         resolution: 256,
         layers_done: None,
         text: None,
@@ -652,6 +655,7 @@ fn a_decompiled_fill_lays_each_channel_with_its_own_blend() {
         replay: false,
         graphs: Some(&lib),
         geometry: None,
+        uv_length: None,
         resolution: 256,
         layers_done: None,
         text: None,
@@ -799,6 +803,7 @@ fn build_on_mesh(layers: Vec<ProjectLayer>, mesh: &texturecraft_geom::Mesh, repl
         replay,
         graphs: None,
         geometry: Some(&geometry),
+        uv_length: None,
         resolution: 256,
         layers_done: None,
         text: None,
@@ -825,6 +830,7 @@ fn a_mask_group_of_strokes_with_polygon_fills_above_them_is_one_paint_effect() {
             replay: true,
             graphs: None,
             geometry: Some(&geometry),
+            uv_length: None,
             resolution: 256,
             layers_done: None,
             text: None,
@@ -1129,4 +1135,56 @@ fn clones_wait_for_what_lies_below_them_and_read_it() {
     assert_eq!(under(0), Some(ids(&stack, &["Base 10", "Effects"])));
     assert_eq!(under(1), Some(ids(&stack, &["Base 10", "Effects", "Base 41"])), "through the folder");
     assert_eq!(under(2), None, "a layer that starts from nothing");
+}
+
+#[test]
+fn a_physically_sized_graph_repeats_by_its_declared_size() {
+    let mut lib = crate::graph_library::GraphLibrary::default();
+    let d = texturecraft_import_reader::decompile::Decompiled {
+        text: "format 3\nnode 1 color r=0.5 g=0.5 b=0.5\noutput grey 1\n".into(),
+        images: vec![],
+        image_defaults: vec![],
+        outputs: vec![("grey".into(), 1)],
+        warnings: vec![],
+        colour_outputs: vec![],
+    };
+    lib.insert_as(&["planks".to_string()], "", d);
+    lib.declare_size([50.0, 50.0]);
+    let (channels, images, options) = (channels(), ProjectImages::none(), ImportOptions::default());
+    let input = SetInput {
+        format_version: 81,
+        channels: &channels,
+        images: &images,
+        mesh_maps: &[],
+        parts: &[],
+        options: &options,
+        replay: false,
+        graphs: Some(&lib),
+        geometry: None,
+        uv_length: Some(125.0),
+        resolution: 256,
+        layers_done: None,
+        text: None,
+    };
+    let sized = |scale_mode| {
+        let mut effect = fill(2, BASE, vec![procedural(BASE, "planks")], vec![]);
+        let ProjectEffect::Fill(f) = &mut effect else { panic!("a fill") };
+        f.projection = 0;
+        f.placement.uv_sizing = Some(UvSizing { scale_mode: Some(scale_mode), physical_size: Some([10.0, 10.0]), ..UvSizing::default() });
+        layer(1, "Planks", ProjectLayerKind::Fill, vec![effect])
+    };
+    let scale_of = |stack: &ImportedStack| {
+        let LayerKind::Fill(f) = &by_name(stack, "Planks").kind else { panic!("a fill layer") };
+        let texturecraft_core::Projection::Uv { scale, .. } = f.projection else { panic!("on the UVs") };
+        scale
+    };
+
+    let physical = import(&set(vec![sized(1)]), &input, 10);
+    let tiled = import(&set(vec![sized(0)]), &input, 10);
+    let unknown = import(&set(vec![sized(1)]), &SetInput { uv_length: None, ..input }, 10);
+
+    assert_eq!(scale_of(&physical), [2.5, 2.5], "125 cm across the texture, 50 cm a tile; the file's own 10 is not read");
+    assert_eq!(scale_of(&tiled), [1.0, 1.0]);
+    assert_eq!(scale_of(&unknown), [1.0, 1.0]);
+    assert!(physical.verdict.all_exact() == tiled.verdict.all_exact() && !unknown.verdict.all_exact(), "a size that is not known is noted");
 }

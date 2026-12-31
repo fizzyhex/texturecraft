@@ -5,6 +5,8 @@
 //! | `projection` 6 (texture space) | UV, identity | exact |
 //! | `projection` 0, identity UV transform | UV, identity | exact |
 //! | `projection` 0 with tiling, offset or rotation | UV with that placement about the texture's centre, v up ([`uv_placement`]) | exact |
+//! | `projection` 0 with `scaleMode` 1 (physical size) | UV repeating as the material's declared size asks ([`crate::physical_size`]) | exact (measured); approximated with a tiling, offset or rotation besides, with uneven sides (not measured), or without a size (plain tiling) |
+//! | `projection` 0 with `scaleMode` 2 | the plain tiling, as mode 0 | exact (measured) |
 //! | `projection` 0 with `uvSamplingWrap` 0, 1, 2 | the same placement as a [`PlacedMode::Uv`] repeating along none, u or v | as above; 1 and 2 approximated (which is u and which v is not verified) |
 //! | `projection` 2 (tri-planar) | [`PlacedMode::TriPlanar`]: the volume ([`volume`]), `sideHardness` as the blend hardness, UV tiling, rotation and offset as the image placement | exact (measured, see below); approximated with a UV offset along v (its direction is planar's, not measured on tri-planar), tiling uneven and rotation together (their order is unmeasured), a size mode other than tiling, or a clipped volume |
 //! | `projection` 1 (planar) | [`PlacedMode::Planar`] with the depth (`depthCulling*`) and facing (`backfaceCulling*`, angle × 180°) falloffs | exact without falloffs or clipping (the volume and image placement measured as tri-planar's); approximated with them (the falloff curves are not measured) |
@@ -35,6 +37,8 @@ use texturecraft_geom::{
 };
 use texturecraft_import_reader::model::{FillEffect, FillPlacement, GridDeformation, ProjectSource, UvTransform};
 
+use super::SetInput;
+use crate::physical_size;
 use crate::status::Status;
 
 // File-format data: the `projection` enum of a fill.
@@ -50,6 +54,10 @@ const WRAP_NONE: u64 = 0;
 const WRAP_U: u64 = 1;
 const WRAP_V: u64 = 2;
 const WRAP_BOTH: u64 = 3;
+// File-format data: `scaleMode` of a UV transform (1: the size its material declares; 0 and 2: `scaleFactors`).
+const SCALE_TILING: u64 = 0;
+const SCALE_PHYSICAL: u64 = 1;
+const SCALE_TILING_CUSTOM: u64 = 2;
 // File-format data: `filtering` (bilinear, smooth).
 const FILTERING_BILINEAR: u64 = 0;
 const FILTERING_SMOOTH: u64 = 2;
@@ -198,9 +206,42 @@ fn repeat(wrap: Option<u64>) -> Repeat {
     }
 }
 
-pub fn map(fill: &FillEffect, mesh: Option<&Mesh>) -> MappedProjection {
+/// [`map`] on the set of `input`, a physically sized fill repeating as its material's size asks.
+pub fn map_in(fill: &FillEffect, input: &SetInput) -> MappedProjection {
+    let repeats = || physical_size::repeats(fill, input.uv_length, input.graphs);
+    map(fill, input.geometry.map(|geometry| geometry.mesh), repeats)
+}
+
+/// The UV transform of a fill on the UVs with its size mode applied, and how exact that is. `repeats` gives the tiling
+/// of a physically sized fill, if its size is known.
+fn sized_uv(fill: &FillEffect, repeats: impl FnOnce() -> Option<[f32; 2]>) -> (Option<UvTransform>, Status) {
+    let uv = fill.uv_transform;
+    let mode = fill.placement.uv_sizing.as_ref().and_then(|sizing| sizing.scale_mode).unwrap_or(SCALE_TILING);
+    match mode {
+        SCALE_TILING | SCALE_TILING_CUSTOM => (uv, Status::Exact),
+        SCALE_PHYSICAL => {
+            let Some(scale) = repeats() else {
+                return (uv, Status::approximated("sized physically, but the file gives no size for its material or mesh: laid on as plain tiling"));
+            };
+            let mut status = Status::Exact;
+            if uv.is_some_and(|t| !t.is_identity()) {
+                status.and(&Status::approximated("a physical size with a tiling, offset or rotation besides (not measured)"));
+            }
+            if scale[0] != scale[1] {
+                status.and(&Status::approximated("a physical size of uneven sides (not measured)"));
+            }
+            let placement = uv.unwrap_or(UvTransform { scale: [1.0, 1.0], translation: [0.0, 0.0], rotation: 0.0 });
+            (Some(UvTransform { scale, ..placement }), status)
+        }
+        other => (uv, Status::approximated(format!("UV size mode {other} laid on as plain tiling"))),
+    }
+}
+
+/// `repeats`: the tiling of a physically sized fill, asked for only where one is laid on the UVs.
+pub fn map(fill: &FillEffect, mesh: Option<&Mesh>, repeats: impl FnOnce() -> Option<[f32; 2]>) -> MappedProjection {
     let identity = Projection::default();
-    let uv = fill.uv_transform.filter(|t| !t.is_identity());
+    let (uv, sizing) = if fill.projection == PROJECTION_UV { sized_uv(fill, repeats) } else { (fill.uv_transform, Status::Exact) };
+    let uv = uv.filter(|t| !t.is_identity());
     let p = &fill.placement;
     let approx = |what: &str| Status::approximated(what.to_string());
     let placed = |mode: PlacedMode| {
@@ -277,6 +318,7 @@ pub fn map(fill: &FillEffect, mesh: Option<&Mesh>) -> MappedProjection {
     };
     let resampled =
         volume || !matches!(&projection, Projection::Uv { scale, rotation, offset } if *scale == [1.0, 1.0] && *rotation == 0.0 && *offset == [0.0, 0.0]);
+    status.and(&sizing);
     if resampled && !matches!(fill.filtering, FILTERING_BILINEAR | FILTERING_SMOOTH) {
         status.and(&Status::approximated(format!("fill filtering {} read as prefiltered", fill.filtering)));
     }
@@ -301,19 +343,55 @@ mod tests {
     use super::*;
     use texturecraft_compose::placed::{self, Point};
     use texturecraft_geom::glam::{Vec2, Vec3};
-    use texturecraft_import_reader::model::{EffectHeader, FillPlacement, TextSource, UvTransform};
+    use texturecraft_import_reader::model::{EffectHeader, FillPlacement, TextSource, UvSizing, UvTransform};
 
     fn fill(projection: u64, uv: Option<UvTransform>) -> FillEffect {
         FillEffect { header: EffectHeader::default(), sources: Vec::new(), projection, filtering: 2, uv_transform: uv, placement: FillPlacement::default() }
     }
 
     fn map(fill: &FillEffect) -> MappedProjection {
-        super::map(fill, None)
+        super::map(fill, None, || None)
     }
 
     fn placed_of(m: &MappedProjection) -> &PlacedProjection {
         let Projection::Placed(p) = &m.projection else { panic!("placed: {:?}", m.projection) };
         p
+    }
+
+    fn sized(mode: u64) -> FillEffect {
+        let mut fill = fill(0, Some(UvTransform { scale: [1.0, 1.0], translation: [0.0, 0.0], rotation: 0.0 }));
+        fill.placement.uv_sizing = Some(UvSizing { scale_mode: Some(mode), physical_size: Some([10.0, 10.0]), ..UvSizing::default() });
+        fill
+    }
+
+    #[test]
+    fn a_physically_sized_uv_fill_repeats_about_the_centre() {
+        let mapped = super::map(&sized(1), None, || Some([1.5, 1.5]));
+
+        assert_eq!(mapped.projection, Projection::Uv { scale: [1.5, 1.5], rotation: 0.0, offset: [0.75, 0.75] });
+        assert!(mapped.status.is_exact());
+    }
+
+    #[test]
+    fn a_physical_size_the_file_does_not_give_is_noted() {
+        let mapped = super::map(&sized(1), None, || None);
+
+        assert_eq!(mapped.projection, Projection::default());
+        assert!(!mapped.status.is_exact());
+
+        let mut turned = sized(1);
+        turned.uv_transform = Some(UvTransform { scale: [1.0, 1.0], translation: [0.0, 0.0], rotation: 0.5 });
+        assert!(!super::map(&turned, None, || Some([1.5, 1.5])).status.is_exact(), "a turn besides is not measured");
+        assert!(!super::map(&sized(1), None, || Some([1.5, 3.0])).status.is_exact(), "nor are uneven sides");
+    }
+
+    #[test]
+    fn other_size_modes_lay_the_plain_tiling() {
+        let custom = super::map(&sized(2), None, || Some([1.5, 1.5]));
+        assert!(custom.status.is_exact() && custom.projection == Projection::default());
+
+        let unknown = super::map(&sized(9), None, || Some([1.5, 1.5]));
+        assert!(!unknown.status.is_exact() && unknown.projection == Projection::default());
     }
 
     #[test]
@@ -524,7 +602,7 @@ mod tests {
         warp.placement.grid = Some(GridDeformation { size: [3, 3], depth: 0.01, vertices: Vec::new() });
         warp.placement.depth_culling = Some(true);
 
-        let mapped = super::map(&warp, Some(&mesh));
+        let mapped = super::map(&warp, Some(&mesh), || None);
         let projection = placed_of(&mapped);
         let at = |pos| placed::taps(projection, bounds, &Point { pos, nrm: Vec3::Z, texel_len: 1.0 / 2048.0, ..Point::default() });
         let centre = at(origin);
@@ -539,13 +617,13 @@ mod tests {
         // the stored mesh is off the origin and longer than the scene unit of 2
         let bounds = (Vec3::new(-0.4, -1.0, -1.1), Vec3::new(0.4, 2.4, 0.3));
         let mesh = Mesh { positions: vec![bounds.0, bounds.1], ..Mesh::default() };
-        let mapped = super::map(&fill(2, None), Some(&mesh));
+        let mapped = super::map(&fill(2, None), Some(&mesh), || None);
         let at = |pos| tri_at(placed_of(&mapped), bounds, pos, Vec3::Z);
         assert!((at(Vec3::ZERO) - Vec2::splat(0.5)).length() < 1e-5);
         assert!((at(Vec3::new(1.0, 0.0, 0.0)) - Vec2::new(1.0, 0.5)).length() < 1e-5);
         // a mesh that fills the scene frame but for float rounding keeps the file's own numbers
         let centred = Mesh { positions: vec![Vec3::new(-1.0, -0.4, -0.2), Vec3::new(1.000_000_1, 0.4, 0.2)], ..Mesh::default() };
-        let mapped = super::map(&fill(2, None), Some(&centred));
+        let mapped = super::map(&fill(2, None), Some(&centred), || None);
         assert_eq!((placed_of(&mapped).volume.offset, placed_of(&mapped).volume.size), ([0.0; 3], [1.0; 3]));
     }
 
