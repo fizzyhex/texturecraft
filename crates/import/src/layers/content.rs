@@ -26,7 +26,7 @@
 
 use std::collections::BTreeMap;
 
-use texturecraft_core::{BlendMode, Channel, ChannelKind, Effect, EffectKind, Fill, LayerId, LayerKind, Levels, Projection, Sampling, Source};
+use texturecraft_core::{BlendMode, Channel, ChannelKind, Effect, EffectKind, Fill, LayerId, LayerKind, Levels, NormalFormat, Projection, Sampling, Source};
 use texturecraft_import_reader::blockers::{Blocker, BlockerKey, BlockerKind};
 use texturecraft_import_reader::model::{
     EffectGroup, EffectHeader, FillEffect, Levels as ProjectLevels, LevelsEffect, PaintEffect, PaintTool, PolygonFillEffect, ProjectEffect, ProjectLayer,
@@ -760,7 +760,7 @@ impl<'a, 'i> ContentMapper<'a, 'i> {
                 }
                 ProjectSource::Bitmap(b) => {
                     status.and(&mapped.status);
-                    match self.bitmap(&b.url) {
+                    match self.bitmap(&b.url, c) {
                         Ok(s) => Some(s),
                         Err(why) => {
                             status.and(&why);
@@ -852,13 +852,15 @@ impl<'a, 'i> ContentMapper<'a, 'i> {
         parts
     }
 
-    /// A bitmap fill source: the image as a resource of the imported project.
-    fn bitmap(&self, url: &str) -> Result<Source, Status> {
+    /// A bitmap fill source for `channel`: the image as a resource of the imported project. A normal map is read with
+    /// green pointing down, as a graph's normals are (measured on projects in both normal formats).
+    fn bitmap(&self, url: &str, channel: Channel) -> Result<Source, Status> {
         match mesh_map_alias(url, self.input.mesh_maps) {
             MeshMapAlias::NotAlias => {}
             _ => return Err(Status::not_computable(Blocker::feature("mesh-map-fill", "fill from a mesh map slot"))),
         }
         match self.input.images.load(url) {
+            Ok(name) if channel.kind() == ChannelKind::NormalMap => Ok(Source::Image { name, normal_format: NormalFormat::DirectX }),
             Ok(name) => Ok(Source::image(name)),
             Err(why) => Err(Status::not_computable(Blocker::feature("unreadable-bitmap", why))),
         }
