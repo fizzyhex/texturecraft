@@ -451,6 +451,10 @@ pub fn channel_to_graph(kind: ChannelKind, v: [f32; 3], linear: bool) -> [f32; 3
     }
 }
 
+/// The number of the `f16_compiled` output format in a parsed graph, there named `ofmt` (`texturecraft_graph::names::OUTPUT_FORMATS`): what
+/// a compiled graph's half float input holds.
+const COMPILED_HALF_FLOAT: u32 = 7;
+
 /// What a render reads of the texture set besides the graph.
 #[derive(Clone, Copy)]
 pub struct RenderEnv<'a> {
@@ -1085,6 +1089,13 @@ impl GraphStore {
                 h.str(o);
             });
         }
+        let signed_inputs = self.signed_inputs(g);
+        if !signed_inputs.is_empty() {
+            h.str("signed inputs");
+            signed_inputs.iter().for_each(|k| {
+                h.u64(u64::from(*k));
+            });
+        }
         for (k, t) in given {
             h.u64(u64::from(*k)).u64(t.w as u64).u64(t.h as u64);
             for p in &t.px {
@@ -1118,6 +1129,30 @@ impl GraphStore {
             .values()
             .filter(|n| n.kind == "input" && n.nums.get("working").is_some_and(|w| *w > 0.5))
             .map(|n| n.nums.get("idx").copied().unwrap_or(0.0) as u32)
+            .collect()
+    }
+
+    /// The inputs through which `g`, run on another channel, reads the stack's height as it is, 0 the flat surface: the
+    /// compiled graph's half float ones. Any other input reads height laid over 0..1.
+    /// Measured: a filter turning height into ambient occlusion through such an input occludes by the signed height's
+    /// slopes, twice those of the height laid over 0..1.
+    pub fn signed_inputs(&self, g: &GraphRef) -> BTreeSet<u32> {
+        let named: BTreeSet<u32> = g
+            .inputs
+            .iter()
+            .filter(|(_, input)| matches!(input, GraphInput::Stack { channel: Some(c) } if c.kind() == ChannelKind::Signed))
+            .map(|(k, _)| *k)
+            .collect();
+        if named.is_empty() {
+            return named;
+        }
+
+        let Ok(plan) = self.parsed(&g.key) else { return BTreeSet::new() };
+        plan.nodes
+            .values()
+            .filter(|n| n.kind == "input" && n.nums.get("ofmt").is_some_and(|format| *format as u32 == COMPILED_HALF_FLOAT))
+            .map(|n| n.nums.get("idx").copied().unwrap_or(0.0) as u32)
+            .filter(|k| named.contains(k))
             .collect()
     }
 
@@ -1423,9 +1458,12 @@ impl GraphStore {
                 GraphInput::Nested(_) | GraphInput::Stack { .. } | GraphInput::StackAlpha { .. } | GraphInput::Anchor { .. } => {}
             }
         }
+        let signed_inputs = self.signed_inputs(g);
         for (k, t) in given.iter().filter(|(k, _)| ![UV_MASK_GIVEN, MESH_POSITION_GIVEN].contains(k) && needed(k)) {
             let mut t = t.clone();
-            if env.signed && matches!(g.inputs.get(k), Some(GraphInput::Stack { channel }) if channel.is_none_or(|c| c.kind() == ChannelKind::Signed)) {
+            let filtered_height =
+                env.signed && matches!(g.inputs.get(k), Some(GraphInput::Stack { channel }) if channel.is_none_or(|c| c.kind() == ChannelKind::Signed));
+            if filtered_height || signed_inputs.contains(k) {
                 per_value(&mut t, |v| 2.0 * v - 1.0);
             }
             put(*k, t);
