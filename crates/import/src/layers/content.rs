@@ -727,7 +727,7 @@ impl<'a, 'i> ContentMapper<'a, 'i> {
     /// What one fill writes per channel.
     fn fill_parts(&mut self, fill: &FillEffect) -> FillParts {
         let ch = self.input.channels;
-        let mapped = projection::map(fill, self.input.geometry.map(|geometry| geometry.mesh));
+        let mapped = projection::map_in(fill, self.input);
         let mut parts = FillParts {
             groups: Vec::new(),
             graphs: Vec::new(),

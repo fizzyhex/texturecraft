@@ -16,10 +16,16 @@ use texturecraft_import_reader::model::{Procedural, ProjectEffect, ProjectSource
 use texturecraft_import_reader::project::ProjectFile;
 
 use crate::native_graphs::{NativeGraph, recognize};
+use crate::physical_size::declared_size;
 use crate::{Cancel, ImportError};
 
 /// Nominal size of decompiled graphs (they render at the texture set's resolution).
 const NOMINAL: usize = 512;
+
+/// A package version as kept with its graphs: `None` when unknown (empty).
+fn named_version(version: &str) -> Option<String> {
+    (!version.is_empty()).then(|| version.to_owned())
+}
 
 pub(crate) fn package_version(p: &Procedural) -> Option<&str> {
     p.url.split_once("?version=").map(|(_, version)| version.trim_end_matches(PACKAGE_SUFFIX))
@@ -76,6 +82,8 @@ pub struct LibraryGraph {
     pub(crate) native: Option<NativeGraph>,
     /// See [`GraphRef::float_outputs`](texturecraft_core::GraphRef::float_outputs).
     pub(crate) float_outputs: BTreeSet<String>,
+    /// The width and height its package declares, in centimetres (see [`crate::physical_size`]).
+    pub(crate) declared_size: Option<[f32; 2]>,
 }
 
 /// The bit of an output's pixel format in a package's description that says its values are floating point (file-format
@@ -238,7 +246,15 @@ impl GraphLibrary {
                 let mut names: Vec<String> = member.map(str::to_owned).into_iter().collect();
                 names.extend(package_path.map(str::to_owned));
                 let float = desc.outputs.iter().filter(|o| o.format.is_some_and(|f| f & FLOAT_FORMAT != 0)).map(|o| o.identifier.clone()).collect();
-                self.insert_graph(&names, version, d, key, native, float);
+                let entry = LibraryGraph {
+                    graph: self.shared(&key, d),
+                    key,
+                    package_version: named_version(version),
+                    native,
+                    float_outputs: float,
+                    declared_size: declared_size(g.xml, &desc.pkg_url),
+                };
+                self.insert_graph(&names, version, entry);
             }
         }
     }
@@ -246,12 +262,29 @@ impl GraphLibrary {
     /// Adds a graph under `names` (keeping graphs already there), and under `version` when it is not empty.
     pub fn insert_as(&mut self, names: &[String], version: &str, d: Decompiled) {
         let key = texturecraft_core::text_key(&d.text);
-        self.insert_graph(names, version, d, key, None, BTreeSet::new());
+        let entry = LibraryGraph {
+            graph: self.shared(&key, d),
+            key,
+            package_version: named_version(version),
+            native: None,
+            float_outputs: BTreeSet::new(),
+            declared_size: None,
+        };
+        self.insert_graph(names, version, entry);
     }
 
-    fn insert_graph(&mut self, names: &[String], version: &str, d: Decompiled, key: String, native: Option<NativeGraph>, float_outputs: BTreeSet<String>) {
-        let graph = self.by_key.entry(key.clone()).or_insert_with(|| Arc::new(d)).clone();
-        let entry = LibraryGraph { graph, key, package_version: (!version.is_empty()).then(|| version.to_owned()), native, float_outputs };
+    /// Declares the size of every graph found by its name alone, as its package would.
+    #[cfg(test)]
+    pub(crate) fn declare_size(&mut self, size: [f32; 2]) {
+        self.by_name.values_mut().for_each(|graph| graph.declared_size = Some(size));
+    }
+
+    /// `d` under its text's `key`: the graph already there with the same text, if any.
+    fn shared(&mut self, key: &str, d: Decompiled) -> Arc<Decompiled> {
+        self.by_key.entry(key.to_owned()).or_insert_with(|| Arc::new(d)).clone()
+    }
+
+    fn insert_graph(&mut self, names: &[String], version: &str, entry: LibraryGraph) {
         for name in names {
             if !version.is_empty() {
                 self.by_version.insert((version.to_string(), name.clone()), entry.clone());

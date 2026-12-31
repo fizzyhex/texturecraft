@@ -50,6 +50,9 @@ pub struct SetInput<'a> {
     pub graphs: Option<&'a crate::graph_library::GraphLibrary>,
     /// The set's mesh parts, for polygon-fill picks and the UV mask; `None` keeps polygon fills placeholders.
     pub geometry: Option<&'a crate::polygon_fill::geometry::SetGeometry<'a>>,
+    /// Centimetres on the mesh that one texture width covers ([`crate::physical_size`]); `None` where the file does not
+    /// say, which keeps physically sized fills at plain tiling.
+    pub uv_length: Option<f32>,
     /// The set's width in texels: the side images the import draws for the set's graphs (the UV mask) have.
     pub resolution: u32,
     /// Counts the layers translated (once per layer and pass), for a progress display; `None` counts nothing.

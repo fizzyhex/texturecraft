@@ -37,7 +37,7 @@ use crate::resources::{CacheImage, ProjectImages, read_cache};
 use crate::safety_net::{self, AGREEMENT_STEPS, Score, SetScene, Strategy};
 use crate::sets::{SetBinding, SetSource};
 use crate::status::Status;
-use crate::{bake_settings, baked, mesh, uv_tiles};
+use crate::{bake_settings, baked, mesh, physical_size, uv_tiles};
 
 /// Resolution for sets with neither a stored result nor a recorded resolution (the reference app's default).
 pub(crate) const FALLBACK_RESOLUTION: u32 = 2048;
@@ -254,6 +254,7 @@ pub fn import(file: &ProjectFile, file_name: &str, options: &ImportOptions, hook
     }
     let bake_ini = file.read(BAKING_INI).ok().and_then(|d| ProjectBakeSettings::parse(&d).ok());
     let normalization = file.mesh_normalization(&scene).ok().flatten();
+    let unit = physical_size::centimetres_per_unit(&scene);
     let cache_entries = file.cache_entries();
     let cache_sets: BTreeSet<String> = cache_entries.iter().map(|e| e.set.clone()).collect();
     let used_slots: BTreeSet<usize> = mesh.submeshes.iter().filter(|part| part.count >= 3).map(|part| part.material).collect();
@@ -315,6 +316,7 @@ pub fn import(file: &ProjectFile, file_name: &str, options: &ImportOptions, hook
                 syscoord,
                 bake: bake_ini.as_ref(),
                 normalization,
+                unit,
                 cache: &cache_entries,
                 hooks: &*hooks,
                 graphs: None,
@@ -438,6 +440,8 @@ struct SetContext<'a, 'h> {
     bake: Option<&'a ProjectBakeSettings>,
     /// How the original normalised its mesh (where high-poly files modelled next to it belong).
     normalization: Option<Normalization>,
+    /// Centimetres per unit of the mesh file, where the project says ([`physical_size::centimetres_per_unit`]).
+    unit: Option<f32>,
     cache: &'a [texturecraft_import_reader::project::CacheEntryRef],
     hooks: &'a Hooks<'h>,
     graphs: Option<&'a GraphLibrary>,
@@ -830,6 +834,8 @@ fn build_set(
     // the layer stack
     let parts: Vec<String> = ctx.mesh.submeshes.iter().filter(|s| s.material == ctx.source.slot).map(|s| s.name.clone()).collect();
     let geometry = SetGeometry::new(ctx.mesh, ctx.source.slot, ctx.polygon_starts);
+    let uv_length = ctx.normalization.zip(ctx.unit).zip(physical_size::uv_rate(ctx.mesh, ctx.source.slot));
+    let uv_length = uv_length.and_then(|((normalization, unit), rate)| physical_size::uv_length(normalization.radius, unit, rate));
     let mut stack = match ctx.project_set {
         Some(project_set) => {
             let replay = ctx.options.replay_strokes && (ctx.hooks.replay.is_some() || only);
@@ -844,6 +850,7 @@ fn build_set(
                 replay,
                 graphs: ctx.graphs,
                 geometry: Some(&geometry),
+                uv_length,
                 resolution: set_size.0.max(set_size.1),
                 layers_done: Some(&done),
                 text: ctx.hooks.text,

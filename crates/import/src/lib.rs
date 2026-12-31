@@ -35,6 +35,7 @@ pub mod mesh;
 pub mod mesh_position;
 mod native_graphs;
 pub mod options;
+pub mod physical_size;
 pub mod pixel_spill;
 pub mod polygon_fill;
 pub mod progress;
