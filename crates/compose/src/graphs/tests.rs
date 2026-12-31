@@ -249,7 +249,9 @@ fn values_cross_the_boundary_both_ways() {
     assert_eq!(graph_to_channel(ChannelKind::Color, v, true), [0.75, 0.25, 1.0]);
     let n = graph_to_channel(ChannelKind::NormalMap, [0.5, 0.5, 1.0, 1.0], false);
     assert_eq!(n, [0.5, 0.5, 1.0], "a flat normal stays flat");
-    for kind in [ChannelKind::Color, ChannelKind::Signed, ChannelKind::Scalar] {
+    let grey = graph_to_channel(ChannelKind::NormalMap, [0.875, 0.875, 0.875, 1.0], false);
+    assert_eq!(grey, [0.875, 0.125, 0.875], "a grey image wired to the normal keeps its blue");
+    for kind in [ChannelKind::Color, ChannelKind::Signed, ChannelKind::Scalar, ChannelKind::NormalMap] {
         let there = graph_to_channel(kind, v, false);
         let back = channel_to_graph(kind, there, false);
         let again = graph_to_channel(kind, [back[0], back[1], back[2], 1.0], false);

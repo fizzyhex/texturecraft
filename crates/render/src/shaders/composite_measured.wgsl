@@ -114,6 +114,9 @@ fn measured_over(mode: u32, below: vec4<f32>, top: vec4<f32>, strength: f32, cha
     }
     let coverage = below.a + weight * (1.0 - below.a);
     if mode >= 27u && mode <= 29u {
+        if below.a <= 0.0 && weight >= 1.0 {
+            return vec4(top.rgb, coverage);
+        }
         return vec4(measured_normal(mode, below.rgb, top.rgb, weight), coverage);
     }
     if below.a >= 1.0 {
