@@ -3139,6 +3139,7 @@ fn graph_region(
             own.is_some_and(|c| c.kind() == ChannelKind::Signed && graph.output_for(c).flatten().is_some_and(|output| graph.float_outputs.contains(output)));
         let [across, down] = env.size;
         let working = inp.graphs.working_inputs(&graph.key);
+        let signed_inputs = inp.graphs.signed_inputs(graph);
         let n = (w * h) as usize;
         let at = |data: &[f32], i: usize, k: usize| data.get(i * comps + k).copied().unwrap_or(0.0);
         // another channel's stack up to the filter, when the graph reads one
@@ -3178,10 +3179,10 @@ fn graph_region(
                                 // the filter's own input carries the stack's coverage as its alpha
                                 let alpha = if is_own { cov.clamp(0.0, 1.0) } else { 1.0 };
                                 if cov <= 0.0 {
-                                    // nothing below: an input named after another channel reads 0; the filter's own reads the flat
-                                    // surface on height and normal
+                                    // nothing below: an input named after another channel reads 0 (the flat surface where it
+                                    // reads signed height); the filter's own reads the flat surface on height and normal
                                     let empty = match c.kind() {
-                                        ChannelKind::Signed if is_own => [0.5; 3],
+                                        ChannelKind::Signed if is_own || signed_inputs.contains(k) => [0.5; 3],
                                         ChannelKind::NormalMap if is_own => [0.5, 0.5, 1.0],
                                         _ => [0.0; 3],
                                     };
@@ -9078,6 +9079,34 @@ mod tests {
         // own: reads the flat surface (inverted: flat again)
         let own = height(GraphInput::Stack { channel: None });
         assert!(own.abs() < 1e-3, "{own}");
+    }
+
+    #[test]
+    fn a_half_float_input_naming_height_reads_it_signed() {
+        // roughness showing what the filter's input reads of a height of `height`, or of an empty one
+        let read = |format: &str, height: Option<f32>| {
+            let mut graphs = GraphStore::default();
+            let text = format!("format 3\nsize 64\nnode 1 input idx=0 gray=1 format=\"{format}\"\noutput result 1\n");
+            let mut filter = GraphRef::new(graphs.add_text(&text), "Height to roughness");
+            filter.inputs.insert(0, GraphInput::Stack { channel: Some(Channel::Height) });
+            filter.outputs.insert(Channel::Roughness, "result".into());
+
+            let mut f = fixture();
+            let id = fill_layer(&mut f.project, [0.25; 3], 0.9);
+            if let (Some(height), Ok(LayerKind::Fill(fill))) = (height, f.project.layer_mut(id).map(|l| &mut l.kind)) {
+                fill.sources.insert(Channel::Height, Source::Uniform([height; 3]));
+            }
+            f.project.layer_mut(id).unwrap().channels.insert(Channel::Height, ChannelBlend { mode: BlendMode::Normal, opacity: 1.0 });
+            content_fx(&mut f, id, EffectKind::Graph { graph: filter, projection: Projection::default() });
+            run_with(&f, &graphs).value(Channel::Roughness, 10, 10)[0]
+        };
+
+        for (height, signed) in [(Some(0.5), 0.5), (Some(0.0), 0.0), (None, 0.0)] {
+            let value = read("f16_compiled", height);
+            assert!((value - signed).abs() < 1e-3, "{height:?}: {value}");
+        }
+        let laid = read("u16_compiled", Some(0.5));
+        assert!((laid - 0.75).abs() < 1e-3, "a fixed point input reads height laid over 0..1: {laid}");
     }
 
     #[test]
