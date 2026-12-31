@@ -280,7 +280,8 @@ fn unit_normal(n: [f32; 3]) -> [f32; 3] {
 /// `t w (1 - a) + b a (1 - w) + f(b, t) w a + empty (1 - a')`, `a' = a + w (1 - a)`, with `b` the straight value below
 /// and `f` clamped as in [`BlendRules::blended3`]. At `a = 1` this is `lerp(below, f, w)`, and for `Normal` it is
 /// `lerp(below, t, w)` at any coverage. `Replace` lerps the value and the coverage to the layer's by `strength`,
-/// `Disable` keeps the stack, and normal-map modes blend the weakened normal ([`weaken_normal`]) over what is shown.
+/// `Disable` keeps the stack, and normal-map modes blend the weakened normal ([`weaken_normal`]) over what is shown, or
+/// lay it as it is at full strength over nothing.
 #[allow(clippy::too_many_arguments)]
 pub fn mix_over(
     mode: BlendMode,
@@ -308,6 +309,10 @@ pub fn mix_over(
     let rules = BlendRules::Measured;
     let out_a = a + w * (1.0 - a);
     if matches!(mode, BlendMode::NormalMapCombine | BlendMode::NormalMapDetail | BlendMode::NormalMapInverseDetail) {
+        // nothing below: a whole layer's normal is laid as it is, whatever its length (measured)
+        if a <= 0.0 && w >= 1.0 {
+            return (top, out_a);
+        }
         // both normals decoded as unit vectors first (measured)
         let below = unit_normal(below).map(|v| v * 0.5 + 0.5);
         return (rules.blend3(mode, below, weaken_normal(top, w)), out_a);
@@ -407,6 +412,19 @@ mod tests {
         let u = n.map(|v| v * 2.0 - 1.0);
         assert!(close(u[0] * u[0] + u[1] * u[1] + u[2] * u[2], 1.0));
         assert_eq!(weaken_normal([0.5, 0.5, 0.0], 0.5), [0.5, 0.5, 1.0], "half way to the opposite normal: a zero vector falls back to flat");
+    }
+
+    #[test]
+    fn a_normal_that_is_no_unit_vector_keeps_its_length_only_over_nothing() {
+        let grey = [0.9, 0.1, 0.9];
+        let flat = [0.5, 0.5, 1.0];
+        for mode in [BlendMode::NormalMapCombine, BlendMode::NormalMapDetail, BlendMode::NormalMapInverseDetail] {
+            assert_eq!(mix_over(mode, flat, 0.0, grey, 1.0, 1.0, flat, true, 3), (grey, 1.0), "{mode:?}");
+            let (over, _) = mix_over(mode, flat, 1.0, grey, 1.0, 1.0, flat, true, 3);
+            let u = over.map(|v| v * 2.0 - 1.0);
+            assert!(close(u[0] * u[0] + u[1] * u[1] + u[2] * u[2], 1.0), "{mode:?}: {over:?}");
+            assert!(close(u[0], -u[1]) && close(u[0], u[2]), "{mode:?} keeps its direction: {over:?}");
+        }
     }
 
     #[test]

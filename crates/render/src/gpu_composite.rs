@@ -3848,6 +3848,61 @@ mod procedural_tests {
     }
 
     #[test]
+    fn a_grey_image_wired_to_the_normal_matches_the_cpu() {
+        use texturecraft_compose::{Composite, composite_tiles, eval::prepare_texture_set_graphs, tile_bytes};
+        use texturecraft_core::{CompositeRules, HeightNormal};
+
+        let Some(mut gpu) = Headless::for_required_tests() else { return };
+        let mesh = Arc::new(primitives::plane(1.0, 1));
+        let gbuf = Arc::new(UvGBuffer::new(&mesh, 0, TILE, TILE).unwrap());
+        let mut project = Project::new("Grey normal", "builtin:plane");
+        project.rules = CompositeRules::measured(HeightNormal::Backward);
+        project.texture_sets.push(TextureSet::new("Plane", 0, TILE));
+        let channels = [Channel::Normal];
+
+        // Red and green too long for a unit normal: blue can't be rebuilt from them
+        let mut graphs = GraphStore::default();
+        let mut source = GraphRef::new(graphs.add_text("format 3\nsize 16\nnode 1 color r=0.9 g=0.9 b=0.9\noutput normal 1\n"), "grey");
+        source.output = Some("normal".into());
+        let fill = Fill { sources: BTreeMap::from([(Channel::Normal, Source::Graph(Box::new(source)))]), ..Default::default() };
+        let layer = project.alloc_id();
+        project.insert_layer(0, Layer::new(layer, "Material", LayerKind::Fill(fill), &channels), None, false).unwrap();
+
+        let pixels = PixelStore::default();
+        let baked = BakedMaps::default();
+        let images = ImageStore::default();
+        let inputs = Inputs {
+            project: &project,
+            ts: 0,
+            mesh: &mesh,
+            gbuf: &gbuf,
+            pixels: &pixels,
+            baked: &baked,
+            block_scales: project.texture_sets[0].block_scales(),
+            preview: None,
+            images: &images,
+            graphs: &graphs,
+            bounds: mesh.bounds(),
+        };
+        prepare_texture_set_graphs(&inputs);
+        let mut program = CompositeProgram::try_compile_inputs(&inputs, None).unwrap();
+        program.set_surface_inputs(&mesh, &gbuf, Some(&baked)).unwrap();
+        gpu.renderer.set_texture_sets(&gpu.device, &gpu.queue, &[((TILE, TILE), 0)], 1);
+        gpu.renderer.composite_on_gpu(&gpu.device, &gpu.queue, 0, &program).unwrap();
+        let mut cpu = Composite::new(&channels, TILE);
+        composite_tiles(&inputs, &mut cpu, &[(0, 0)]);
+
+        let read = |bytes: &[u8]| -> [f32; 3] { std::array::from_fn(|i| half::f16::from_le_bytes([bytes[i * 2], bytes[i * 2 + 1]]).to_f32()) };
+        let expected = read(&tile_bytes(&cpu, &baked, texturecraft_core::AoMixing::Multiply, DisplayKind::Normal, 0, 0));
+        let (_, _, actual) = Readback::blocking(&gpu.device, &gpu.queue, gpu.renderer.display_textures()[0][2]).unwrap();
+        let actual = read(&actual);
+        for (gpu, cpu) in actual.iter().zip(expected) {
+            assert!((gpu - cpu).abs() < 0.01, "GPU {actual:?}, CPU {expected:?}");
+        }
+        assert!(actual[2] > 0.0 && (actual[2] - actual[0]).abs() < 0.01, "blue follows the image: {actual:?}");
+    }
+
+    #[test]
     fn imported_graph_sources_and_stack_effects_keep_gpu_compositing() {
         use texturecraft_compose::{Composite, composite_tiles, eval::prepare_texture_set_graphs, tile_bytes};
         use texturecraft_core::{CompositeRules, GraphInput, HeightNormal, ImagePlacement, MinifiedReads, PlacedProjection, Volume};
