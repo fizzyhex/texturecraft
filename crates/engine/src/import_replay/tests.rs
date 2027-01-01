@@ -324,6 +324,25 @@ fn a_2d_view_dab_on_shared_uvs_is_sized_by_the_meshs_first_surface_there() {
     assert_eq!(mask_at(&out[0], c, c - 8).1, 0.0);
 }
 
+#[test]
+fn a_2d_view_dab_laid_on_shared_uvs_lies_on_the_meshs_first_surface_there() {
+    // the wall, then a copy of it stretched four times along u, far off: a round dab on it is four times narrower in u
+    let mut mesh = wall();
+    let mut copy = wall();
+    for p in &mut copy.positions {
+        *p = Vec3::new(p.x * 4.0, p.y, 50.0);
+    }
+    mesh.append(&copy).unwrap();
+    mesh.submeshes.iter_mut().for_each(|s| s.material = 0);
+    mesh.materials.truncate(1);
+    let job = mask_job(vec![stroke(StrokeSpace::Uv, &[[0.5, 0.5]])]);
+    assert_ne!(job.steps[0].brush.alignment, TipAlignment::Uv);
+    let out = replay(&mesh, &[job]);
+    let c = RES / 2;
+    assert!(mask_at(&out[0], c + 4, c).1 > 0.9 && mask_at(&out[0], c, c + 4).1 > 0.9, "a radius of 6.4 texels both ways");
+    assert_eq!((mask_at(&out[0], c + 8, c).1, mask_at(&out[0], c, c + 8).1), (0.0, 0.0));
+}
+
 /// Two walls side by side on UV tiles 1001 and 1002, their UVs in `set`'s atlas as the session's tiled mesh has them.
 fn udim_wall(set: &TextureSet) -> Mesh {
     let mut m = primitives::udim_plane().unwrap();

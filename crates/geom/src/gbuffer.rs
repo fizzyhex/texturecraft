@@ -165,8 +165,8 @@ impl UvGBuffer {
         Some(last.and_then(|(_, triangle)| self.cover(mesh, i, *triangle)).unwrap_or(owner))
     }
 
-    /// The surface of `triangle` at the centre of texel `i`.
-    fn cover(&self, mesh: &Mesh, i: usize, triangle: u32) -> Option<Surface> {
+    /// The surface of `triangle` at the centre of texel `i`, whichever owns the texel; `None` where it does not cover it.
+    pub fn cover(&self, mesh: &Mesh, i: usize, triangle: u32) -> Option<Surface> {
         let (width, height) = (self.width, self.height);
         let size = DVec2::new(f64::from(width), f64::from(height));
         let corners = corner_uvs(mesh, triangle as usize)?.map(|uv| uv.as_dvec2() * size);
@@ -225,6 +225,8 @@ mod tests {
             assert_eq!(last.surface_last(&m, i), last.surface(&m, i));
         }
         assert_eq!(shared.surface_last(&m, 255), None);
+        assert_eq!([0, 1].map(|t| last.cover(&m, 1, t).map(|s| s.tri)), [Some(0), Some(1)], "any triangle there, the owner or not");
+        assert_eq!(last.cover(&m, 255, 0), None);
         // Copies in the same place: the last one, as before
         assert_eq!(owners([level, level], SharedTexel::NearestToOrigin).tri, owners([level, level], SharedTexel::Last).tri);
     }

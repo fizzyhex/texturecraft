@@ -261,8 +261,9 @@ struct SetMesh {
     texel: f32,
     /// A texel's side on the mesh, on average over the set.
     world_per_texel: f32,
-    /// A texel's side on the mesh at each texel, once asked for ([`SetMesh::world_per_texel_at`]).
-    densities: OnceLock<Vec<f32>>,
+    /// A texel's side on the mesh at each texel and the triangle it is measured on, once asked for
+    /// ([`SetMesh::first_surface_at`]).
+    densities: OnceLock<Vec<(f32, u32)>>,
     center: Vec3,
     radius: f32,
 }
@@ -381,21 +382,26 @@ impl SetMesh {
     /// reaches as far as the first one's has it; and a copy of its head two hundred times smaller on the head's UVs,
     /// after it in the mesh, sizes nothing).
     fn world_per_texel_at(&self, i: usize) -> Option<f32> {
+        self.first_surface_at(i).map(|(side, _)| side)
+    }
+
+    /// [`SetMesh::world_per_texel_at`] and the triangle it is measured on.
+    fn first_surface_at(&self, i: usize) -> Option<(f32, u32)> {
         let densities = self.densities.get_or_init(|| {
-            let mut out = vec![0.0f32; self.gbuf.tri.len()];
+            let mut out = vec![(0.0f32, NO_TRI); self.gbuf.tri.len()];
             for t in self.mesh.triangles_of(self.material) {
                 let Some(side) = self.world_per_texel_on(t) else { continue };
                 triangle_texels(&self.mesh, t, self.width, self.height, |x, y| {
                     if let Some(o) = out.get_mut(self.index(x, y))
-                        && *o == 0.0
+                        && o.0 == 0.0
                     {
-                        *o = side;
+                        *o = (side, t as u32);
                     }
                 });
             }
             out
         });
-        densities.get(i).copied().filter(|side| *side > 0.0)
+        densities.get(i).copied().filter(|(side, _)| *side > 0.0)
     }
 
     /// A brush's radius in the mesh's units: a size on the texture through the set's average density (a 3D-view stroke
@@ -1814,7 +1820,9 @@ fn lay_uv_stroke_on_mesh(set: &SetMesh, brush: &ReplayBrush, tip: &Tip, stroke: 
 }
 
 /// A 2D-view stroke's dabs ([`uv_dabs`]) on the mesh, at the surface under each one's centre and as large as the brush
-/// is there, the tip along the mesh's tangent, then their symmetry copies. A dab whose centre is off the islands has no
+/// is there, the tip along the mesh's tangent, then their symmetry copies. Of several surfaces sharing the texel it is
+/// the mesh's first one's place and size ([`SetMesh::world_per_texel_at`]; measured on one project, whose eight drawers
+/// share their UVs at two densities: with the last one's place the base colour's error is nearly twice as large). A dab whose centre is off the islands has no
 /// surface and is dropped (what the file's app does with it is not measured; nor whether a tip on a mirrored island
 /// reads as in the 2D view, as laid here).
 fn uv_dabs_on_mesh(set: &SetMesh, brush: &ReplayBrush, tip: &Tip, stroke: &ReplayStroke) -> Vec<Stamp> {
@@ -1824,7 +1832,8 @@ fn uv_dabs_on_mesh(set: &SetMesh, brush: &ReplayBrush, tip: &Tip, stroke: &Repla
         if !(x >= 0.0 && y >= 0.0 && x < width && y < height) {
             return None;
         }
-        d.along_tangent(&set.mesh, &set.gbuf, set.world_per_texel_at(set.index(x as u32, y as u32))? * width)
+        let (side, triangle) = set.first_surface_at(set.index(x as u32, y as u32))?;
+        d.along_tangent(&set.mesh, &set.gbuf, triangle, side * width)
     };
     let mut dabs: Vec<Stamp> = uv_dabs(set, brush, tip, stroke).iter().filter_map(on_mesh).collect();
     let copies: Vec<Stamp> = symmetry(stroke).iter().flat_map(|m| dabs.iter().filter_map(move |d| copied(d, m))).collect();
