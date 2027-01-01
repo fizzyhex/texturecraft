@@ -292,8 +292,10 @@ mod tests {
             let path = folder.path().join(crate::pipeline_cache::file_name(&gpu.device.adapter_info(), "test").unwrap());
             let snapshot = compiles.cache().unwrap().get_data().unwrap();
 
-            // A snapshot of the right size can still hold stale bytes
-            while !DiskPipelineCache::snapshot_matches(&path, &snapshot) {
+            // Windows cannot replace a file while it is open, so read it only once a save that can hold
+            // the snapshot has finished. A snapshot of the right size can still hold stale bytes
+            let saved = || compiles.device_pipelines().disk.get().and_then(DiskPipelineCache::persisted_bytes).is_some_and(|size| size > snapshot.len() as u64);
+            while !(saved() && DiskPipelineCache::snapshot_matches(&path, &snapshot)) {
                 assert!(started.elapsed() < WAIT_TIMEOUT, "the final cache snapshot was never written");
                 std::thread::sleep(POLL_INTERVAL);
             }
