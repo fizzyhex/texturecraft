@@ -5245,7 +5245,9 @@ impl<'a, 'b> Texel<'a, 'b> {
         let linear = cooked.is_some_and(|cook| cook.is_linear(output));
         let light = kind == ChannelKind::Color && !linear && self.minified(graph, projection).is_some();
         let value = self.graph_sample(cooked, graph, output, projection, light)?;
-        Some(graphs::graph_to_channel(kind, value, linear || light))
+        let value = graphs::graph_to_channel(kind, value, linear || light);
+        let turn = self.inp.project.rules.fill_normals.turn(projection).filter(|_| kind == ChannelKind::NormalMap);
+        Some(turn.map_or(value, |degrees| graphs::turn_normal(value, degrees)))
     }
 
     /// This texel's sides across and down in the image a UV projection lays (`None` for the others).
@@ -8981,6 +8983,34 @@ mod tests {
         // 2 x 2 one 0.35 of the way to it, with 7 of the 16 parts of the weight
         let measured = roughness(CompositeRules::measured(HeightNormal::Native));
         assert!((measured - 0.339).abs() < 0.005, "nine reads: {measured}");
+    }
+
+    #[test]
+    fn measured_rules_turn_the_normals_of_a_turned_graph_fill() {
+        // one slope all over, so only its direction can change: right and, a graph's green pointing down, a little down
+        let mut graphs = GraphStore::default();
+        let key = graphs.add_text("format 3\nsize 16\nnode 1 color r=0.8 g=0.6 b=0.9\noutput out 1\n");
+        let normal = |rules: CompositeRules, scale: [f32; 2], rotation: f32| {
+            let mut f = fixture();
+            f.project.rules = rules;
+            f.project.texture_sets[0].channels.push((Channel::Normal, texturecraft_core::ChannelFormat::Rgb16F));
+            graph_fill(&mut f, Channel::Normal, GraphRef::new(key.clone(), "slope"), Projection::Uv { scale, rotation, offset: [0.0; 2] });
+            let [x, y, _] = run_with(&f, &graphs).value(Channel::Normal, 10, 10);
+            Vec2::new(x - 0.5, y - 0.5)
+        };
+        let measured = CompositeRules::measured(HeightNormal::Native);
+        let unturned = normal(measured, [1.0; 2], 0.0);
+        assert!(unturned.x > 0.2 && unturned.y < -0.05, "right and down: {unturned}");
+
+        for rotation in [90.0f32, 135.0, 270.0] {
+            let turned = Vec2::from_angle(rotation.to_radians()).rotate(unturned);
+            for scale in [[2.0, 2.0], [-3.0, -2.0]] {
+                let got = normal(measured, scale, rotation);
+                assert!(got.distance(turned) < 0.005, "{rotation} degrees at {scale:?}: {got}, not {turned}");
+            }
+            assert!(normal(CompositeRules::default(), [2.0; 2], rotation).distance(unturned) < 0.005, "TextureCraft's own rules leave it");
+        }
+        assert!(normal(measured, [-2.0; 2], 0.0).distance(unturned) < 0.005, "negative scales alone leave it");
     }
 
     #[test]

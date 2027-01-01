@@ -678,6 +678,7 @@ impl CompositeProgram {
         let mut effects = Vec::new();
         let mut procedural = ProceduralInputs::with_graphs(ts, set.resolution, graphs);
         procedural.minified = minified;
+        procedural.fill_normals = project.rules.fill_normals;
 
         // P8: a UV tile atlas's block, its tile scales and the set's own resolution
         let layout = udim::UdimLayout::of(set);
@@ -1196,6 +1197,7 @@ impl CompositeProgram {
         let mut paint = PaintInputs::default();
         let mut procedural = ProceduralInputs::with_graphs(ts, set.resolution, graphs);
         procedural.minified = minified;
+        procedural.fill_normals = project.rules.fill_normals;
 
         // P8: a UV tile atlas's block, its tile scales and the set's own resolution
         let layout = udim::UdimLayout::of(set);

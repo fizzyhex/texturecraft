@@ -388,7 +388,7 @@ fn placed_uv_value(layer: Operation, uv: vec2<f32>, with_alpha: bool) -> vec4<f3
 
 // The image kinds of an imported graph's cooked output (GRAPH_IMAGE_* in gpu_composite.rs)
 fn is_graph_image(kind: u32) -> bool {
-    return kind >= 8u && kind <= 12u;
+    return kind >= 8u && kind <= 13u;
 }
 
 // A UV tile without its image in a tile-image table (TILE_IMAGE_ABSENT in Rust)

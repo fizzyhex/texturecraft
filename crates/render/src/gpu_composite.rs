@@ -82,6 +82,8 @@ const GRAPH_IMAGE_SCALAR: u32 = 9;
 const GRAPH_IMAGE_SIGNED: u32 = 10;
 const GRAPH_IMAGE_NORMAL: u32 = 11;
 const GRAPH_IMAGE_DATA: u32 = 12;
+/// [`GRAPH_IMAGE_NORMAL`] turned by the rotation of the fill's UV projection (`FillNormals::turn`)
+const GRAPH_IMAGE_TURNED_NORMAL: u32 = 13;
 
 /// Cooked output lookup at the resolution of the GPU program, without evaluating graphs on the UI thread.
 #[derive(Clone, Copy)]
@@ -881,6 +883,7 @@ fn graph_operation(
         ChannelKind::Color => GRAPH_IMAGE_COLOR,
         ChannelKind::Scalar => GRAPH_IMAGE_SCALAR,
         ChannelKind::Signed => GRAPH_IMAGE_SIGNED,
+        ChannelKind::NormalMap if inputs.fill_normals.turn(projection).is_some() => GRAPH_IMAGE_TURNED_NORMAL,
         ChannelKind::NormalMap => GRAPH_IMAGE_NORMAL,
         ChannelKind::Data => GRAPH_IMAGE_DATA,
     };
@@ -4150,6 +4153,69 @@ mod procedural_tests {
                     let worst = bytes.iter().zip(&actual).map(|(cpu, gpu)| cpu.abs_diff(*gpu)).max();
                     assert!(worst.is_some_and(|difference| difference <= 1), "{name} at opacity {opacity}: {worst:?}");
                 }
+            }
+        }
+    }
+
+    /// A turned fill turns the normals of its graph under the measured rules, and only there.
+    #[test]
+    fn a_turned_graph_fills_normals_match_the_cpu() {
+        use texturecraft_compose::{Composite, composite_tiles, eval::prepare_texture_set_graphs, tile_bytes};
+        use texturecraft_core::{CompositeRules, HeightNormal};
+
+        let Some(mut gpu) = Headless::for_required_tests() else { return };
+        let mesh = Arc::new(primitives::plane(1.0, 1));
+        let gbuf = Arc::new(UvGBuffer::new(&mesh, 0, TILE, TILE).unwrap());
+        let mut graphs = GraphStore::default();
+        let slope = GraphRef::new(graphs.add_text("format 3\nsize 16\nnode 1 color r=0.8 g=0.6 b=0.9\noutput out 1\n"), "slope");
+        let mut normals = |rules: CompositeRules, scale: [f32; 2], rotation: f32| {
+            let mut project = Project::new("Turned normals", "builtin:plane");
+            project.rules = rules;
+            project.texture_sets.push(TextureSet::new("Plane", 0, TILE));
+            let fill = Fill {
+                sources: BTreeMap::from([(Channel::Normal, Source::Graph(Box::new(slope.clone())))]),
+                projection: Projection::Uv { scale, rotation, offset: [0.1, 0.2] },
+                ..Default::default()
+            };
+            let id = project.alloc_id();
+            project.insert_layer(0, Layer::new(id, "Slope", LayerKind::Fill(fill), &[Channel::Normal]), None, false).unwrap();
+            let (pixels, baked, images) = (PixelStore::default(), BakedMaps::default(), ImageStore::default());
+            let inputs = Inputs {
+                project: &project,
+                ts: 0,
+                mesh: &mesh,
+                gbuf: &gbuf,
+                pixels: &pixels,
+                baked: &baked,
+                block_scales: project.texture_sets[0].block_scales(),
+                preview: None,
+                images: &images,
+                graphs: &graphs,
+                bounds: mesh.bounds(),
+            };
+            prepare_texture_set_graphs(&inputs);
+            let mut program = CompositeProgram::try_compile_inputs(&inputs, None).unwrap();
+            program.set_surface_inputs(&mesh, &gbuf, Some(&baked)).unwrap();
+            gpu.renderer.set_texture_sets(&gpu.device, &gpu.queue, &[((TILE, TILE), 0)], 1);
+            gpu.renderer.composite_on_gpu(&gpu.device, &gpu.queue, 0, &program).unwrap();
+            let mut cpu = Composite::new(&[Channel::Normal], TILE);
+            composite_tiles(&inputs, &mut cpu, &[(0, 0)]);
+            let expected = tile_bytes(&cpu, &baked, texturecraft_core::AoMixing::Multiply, DisplayKind::Normal, 0, 0);
+            let (_, _, actual) = Readback::blocking(&gpu.device, &gpu.queue, gpu.renderer.display_textures()[0][DisplayKind::Normal as usize]).unwrap();
+            let decode = |bytes: &[u8]| -> Vec<f32> { bytes.chunks_exact(2).map(|half| half::f16::from_le_bytes([half[0], half[1]]).to_f32()).collect() };
+            (decode(&actual), decode(&expected))
+        };
+
+        for rules in [CompositeRules::default(), CompositeRules::measured(HeightNormal::Backward)] {
+            let (unturned, _) = normals(rules, [2.0; 2], 0.0);
+            for (scale, rotation) in [([2.0, 2.0], 90.0), ([2.4, 2.4], 135.0), ([-3.0, -2.0], 270.0), ([-2.0, 2.0], 90.0), ([-2.0, -2.0], 0.0)] {
+                let (actual, expected) = normals(rules, scale, rotation);
+                let apart = |a: &[f32], b: &[f32]| a.iter().zip(b).map(|(a, b)| (a - b).abs()).fold(0.0, f32::max);
+                let label = format!("{rotation} degrees at {scale:?} under {rules:?}");
+                assert_eq!(actual.len(), expected.len(), "{label}");
+                assert!(apart(&actual, &expected) <= 0.003, "{label}: GPU {:?}, CPU {:?}", &actual[..4], &expected[..4]);
+                let turns = rules.fill_normals.turn(&Projection::Uv { scale, rotation, offset: [0.0; 2] }).is_some();
+                assert_eq!(apart(&actual, &unturned) > 0.1, turns, "{label}: {:?} from {:?}", &actual[..4], &unturned[..4]);
             }
         }
     }

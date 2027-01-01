@@ -439,6 +439,13 @@ pub fn graph_to_channel(kind: ChannelKind, v: [f32; 4], linear: bool) -> [f32; 3
     }
 }
 
+/// A normal channel's value (green up) turned by `degrees`, as a UV transformation turns the image holding it.
+pub fn turn_normal([red, green, blue]: [f32; 3], degrees: f32) -> [f32; 3] {
+    let (sin, cos) = degrees.to_radians().sin_cos();
+    let (x, y) = (red - 0.5, green - 0.5);
+    [(0.5 + x * cos - y * sin).clamp(0.0, 1.0), (0.5 + x * sin + y * cos).clamp(0.0, 1.0), blue]
+}
+
 /// [`graph_to_channel`] undone: a channel value as a graph's input reads it (`linear`: the input is declared linear).
 pub fn channel_to_graph(kind: ChannelKind, v: [f32; 3], linear: bool) -> [f32; 3] {
     match kind {

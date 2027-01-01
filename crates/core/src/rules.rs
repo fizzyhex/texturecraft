@@ -2,17 +2,18 @@
 //! from the reference app's renders, which a project imported from that app switches on so it looks as it did there.
 //!
 //! The setting is saved in the project only when it differs from the default, so projects made in TextureCraft are
-//! written, composited and exported exactly as before. Three independent parts:
+//! written, composited and exported exactly as before. Independent parts:
 //!
 //! - [`BlendRules`]: the blend formulas and how a layer is laid over the stack (see [`BlendRules::Measured`]).
 //! - [`HeightNormal`]: how the exported normal map is derived from the height channel and combined with the baked
 //!   normal and the normal channel.
 //! - [`SharedUvs`]: which surface a texel shows where UVs overlap.
 //! - [`MinifiedReads`]: how a fill reads an image smaller than it is stored.
+//! - [`FillNormals`]: whether a turned fill turns the normals it lays.
 
 use serde::{Deserialize, Serialize};
 
-use crate::BlendMode;
+use crate::{BlendMode, Projection};
 
 /// The rules of one project. The default is TextureCraft's own on all counts.
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Hash, Serialize, Deserialize, Default)]
@@ -25,13 +26,21 @@ pub struct CompositeRules {
     pub shared_uvs: SharedUvs,
     #[serde(default, skip_serializing_if = "MinifiedReads::is_native")]
     pub minified: MinifiedReads,
+    #[serde(default, skip_serializing_if = "FillNormals::is_native")]
+    pub fill_normals: FillNormals,
 }
 
 impl CompositeRules {
     /// The rules measured from the reference app, with the height filter of the document it came from (the image filter is
     /// its current one, see [`MinifiedReads::for_document_format`]).
     pub fn measured(height_normal: HeightNormal) -> CompositeRules {
-        CompositeRules { blend: BlendRules::Measured, height_normal, shared_uvs: SharedUvs::NearestToOrigin, minified: MinifiedReads::Nine }
+        CompositeRules {
+            blend: BlendRules::Measured,
+            height_normal,
+            shared_uvs: SharedUvs::NearestToOrigin,
+            minified: MinifiedReads::Nine,
+            fill_normals: FillNormals::Turned,
+        }
     }
 
     /// True for TextureCraft's own rules (the project file leaves the setting out).
@@ -156,6 +165,33 @@ impl MinifiedReads {
     /// measured from there on read nine times.
     pub fn for_document_format(version: u32) -> MinifiedReads {
         if version < 55 { MinifiedReads::Once } else { MinifiedReads::Nine }
+    }
+}
+
+/// What a fill turned over the UVs does to the normals of a graph it lays.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash, Serialize, Deserialize, Default)]
+pub enum FillNormals {
+    /// TextureCraft's own: the image turns, its normals keep the directions they are stored with.
+    #[default]
+    Native,
+    /// Measured: the normals turn with the image. Turns of 90, 135 and 270 degrees were measured, the last one with both
+    /// scales negative; two negative scales alone leave the normals as they are.
+    Turned,
+}
+
+impl FillNormals {
+    /// True for TextureCraft's own rule (the project file leaves the setting out).
+    pub fn is_native(&self) -> bool {
+        *self == FillNormals::Native
+    }
+
+    /// Degrees a graph's normals turn when laid through `projection`, `None` where they stay as they are. A fill mirrored
+    /// along one axis and the other projections were not measured and stay as they are too.
+    pub fn turn(self, projection: &Projection) -> Option<f32> {
+        match projection {
+            Projection::Uv { scale: [across, down], rotation, .. } if self == FillNormals::Turned && *rotation != 0.0 && across * down > 0.0 => Some(*rotation),
+            _ => None,
+        }
     }
 }
 
@@ -451,12 +487,15 @@ mod tests {
     fn rules_round_trip_through_json() {
         let r = CompositeRules::measured(HeightNormal::Sobel);
         let json = serde_json::to_value(r).unwrap_or_default();
-        assert_eq!(json, serde_json::json!({"blend": "Measured", "height_normal": "Sobel", "shared_uvs": "NearestToOrigin", "minified": "Nine"}));
+        assert_eq!(
+            json,
+            serde_json::json!({"blend": "Measured", "height_normal": "Sobel", "shared_uvs": "NearestToOrigin", "minified": "Nine", "fill_normals": "Turned"})
+        );
         assert_eq!(serde_json::from_value::<CompositeRules>(json).ok(), Some(r));
         assert_eq!(serde_json::from_value::<CompositeRules>(serde_json::json!({})).ok(), Some(CompositeRules::default()));
-        // a project saved before the last two rules were known keeps the look it was saved with
+        // a project saved before the later rules were known keeps the look it was saved with
         let saved = serde_json::json!({"blend": "Measured", "height_normal": "Sobel"});
-        let old = CompositeRules { shared_uvs: SharedUvs::Native, minified: MinifiedReads::Native, ..r };
+        let old = CompositeRules { shared_uvs: SharedUvs::Native, minified: MinifiedReads::Native, fill_normals: FillNormals::Native, ..r };
         assert_eq!(serde_json::from_value::<CompositeRules>(saved.clone()).ok(), Some(old));
         assert_eq!(serde_json::to_value(old).ok(), Some(saved));
     }

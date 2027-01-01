@@ -5,7 +5,7 @@ use super::{
 use super::{Arc, BTreeMap, Channel, CompositeGraphs, Cooked, GRAPH_OUTPUT_PENDING, GraphRef, GraphUse, LayerId, generator_p2, gpu_curvature, p3b};
 use texturecraft_compose::graphs::RenderEnv;
 
-use texturecraft_core::{MinifiedReads, TileGrid, UDIM_RANGE};
+use texturecraft_core::{FillNormals, MinifiedReads, TileGrid, UDIM_RANGE};
 
 /// A UV tile without its image in a tile-image table.
 pub(crate) const TILE_IMAGE_ABSENT: u32 = 0xffff_fffe;
@@ -63,6 +63,8 @@ pub(super) struct ProceduralInputs<'a> {
     pub(super) tile_grid: Option<TileGrid>,
     /// How a fill reads a minified image
     pub(super) minified: MinifiedReads,
+    /// Whether a turned fill turns the normals it lays
+    pub(super) fill_normals: FillNormals,
     /// The tile-image tables packed so far (`pack_tile_images`): their tiles, how their images
     /// are read, and their offset
     pub(super) tile_tables: Vec<(BTreeMap<u32, String>, ImageUse, u32)>,
@@ -104,6 +106,7 @@ impl<'a> ProceduralInputs<'a> {
             p3b_fields: Vec::new(),
             micro: generator_p2::MicroPlan::default(),
             minified: MinifiedReads::Native,
+            fill_normals: FillNormals::Native,
             tile_grid: None,
             tile_tables: Vec::new(),
         }

@@ -80,6 +80,13 @@ fn decode_image_sample(layer: Operation, rgb: vec3<f32>) -> vec3<f32> {
         case 4u, 11u: { return vec3(rgb.r, 1.0 - rgb.g, rgb.b); }
         case 9u: { return vec3(rgb.r); }
         case 10u: { return vec3(rgb.r * 2.0 - 1.0); }
+        case 13u: {
+            // Turned with the fill, its own blue kept (compose graphs::turn_normal)
+            let xy = vec2(rgb.r, 1.0 - rgb.g) * 2.0 - 1.0;
+            let turn = layer.projection.xy;
+            let turned = vec2(xy.x * turn.x - xy.y * turn.y, xy.x * turn.y + xy.y * turn.x);
+            return vec3(clamp(turned * 0.5 + 0.5, vec2(0.0), vec2(1.0)), rgb.b);
+        }
         case 0u, 8u: {
             // A colour read on linear levels (placed_image_read 2) is linear already
             if (srgb[layer.ids.z + 2u] & 256u) != 0u && placed_image_read(layer) != 2u {
