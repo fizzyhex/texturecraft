@@ -17,9 +17,11 @@ use crate::visibility::EyeDepth;
 
 mod fill_triangle;
 mod projected_dab;
+mod reached_texels;
 
 use fill_triangle::FillTriangle;
 use projected_dab::ProjectedDab;
+use reached_texels::ReachedTexels;
 
 /// The stroke alpha being accumulated for one texture set.
 #[derive(Clone, Debug)]
@@ -143,9 +145,15 @@ impl StrokeCanvas {
         let painted = match &mut self.pickup {
             Some(pickup) => pickup.stamp(&mut self.alpha, &texels, center, source, self.stamp_blending),
             None => {
-                for &(x, y, strength) in &texels {
-                    let previous = from_u16(self.alpha.get(x, y)[0]);
-                    self.alpha.set(x, y, &[to_u16(self.stamp_blending.accumulate(previous, strength))]);
+                let (width, height) = (self.alpha.width(), self.alpha.height());
+                for run in texels.chunk_by(|a, b| tile_of(a) == tile_of(b)) {
+                    let Some((tx, ty)) = run.first().map(tile_of) else { continue };
+                    let Some(tile) = self.alpha.tile_mut(tx, ty, &[]) else { continue };
+                    for &(x, y, strength) in run.iter().filter(|(x, y, _)| *x < width && *y < height) {
+                        if let Some(alpha) = tile.get_mut((y % TILE * TILE + x % TILE) as usize) {
+                            *alpha = to_u16(self.stamp_blending.accumulate(from_u16(*alpha), strength));
+                        }
+                    }
                 }
                 true
             }
@@ -153,8 +161,8 @@ impl StrokeCanvas {
 
         if painted {
             deposited(&self.alpha, self.pickup.as_ref().map_or(texels.as_slice(), Pickup::deposits));
-            for &(x, y, strength) in &texels {
-                if strength > 0.0 {
+            for run in texels.chunk_by(|a, b| tile_of(a) == tile_of(b)) {
+                if let Some(&(x, y, _)) = run.iter().find(|(_, _, strength)| *strength > 0.0) {
                     self.touch(x, y);
                 }
             }
@@ -163,6 +171,11 @@ impl StrokeCanvas {
         texels.clear();
         self.texels = texels;
     }
+}
+
+/// The tile of a stamp's texel.
+fn tile_of(&(x, y, _): &(u32, u32, f32)) -> (u32, u32) {
+    (x / TILE, y / TILE)
 }
 
 fn limit_stamp(texels: &mut [(u32, u32, f32)], limit: Option<&(TileImage, bool)>) {
@@ -315,7 +328,8 @@ pub fn round_reach(offset: Vec3, normal: Vec3, radius: f32, slack: f32) -> f32 {
     if height >= 1.0 || height.is_nan() {
         return f32::INFINITY;
     }
-    flat / radius * (1.0 - height * height).powf(-ROUND_REACH_POWER)
+    // (on the plane the power is 1, and working it out costs more than the rest)
+    if height == 0.0 { flat / radius } else { flat / radius * (1.0 - height * height).powf(-ROUND_REACH_POWER) }
 }
 
 /// What is left of a `height` off the plane of a stamp of `radius` past `slack` (at most as far as surfaces are gathered).
@@ -374,7 +388,7 @@ pub fn rasterize_with_stencil(canvas: &mut StrokeCanvas, context: &RasterCtx, st
 
         if let Some(stencil) = stencil.as_deref_mut() {
             let sample = |position, alpha, owner| ProjectedDab::sample(stencil, position, alpha, owner);
-            let parts = scan.scan(stamp, &triangles, &sample);
+            let parts = scan.scan(stamp, &triangles, None, &sample);
             add_projected_stamp(canvas, context, stencil, parts, stamp.source);
         } else if context.gbuf.shared_surfaces
             && let Some(mut places) = canvas.places.take()
@@ -391,7 +405,9 @@ pub fn rasterize_with_stencil(canvas: &mut StrokeCanvas, context: &RasterCtx, st
             canvas.places = Some(places);
             canvas.add_stamp(center, stamp.source);
         } else {
-            let center = scan.footprint(stamp, &triangles, &mut canvas.texels);
+            // once a texel is painted in full no later stamp changes it; a pickup reads every stamp's texels and centre
+            let full = canvas.pickup.is_none().then_some(&canvas.alpha);
+            let center = scan.footprint(stamp, &triangles, full, &mut canvas.texels);
             canvas.add_stamp(center, stamp.source);
         }
     }
@@ -404,7 +420,7 @@ pub fn footprint(context: &RasterCtx, stamp: &Stamp) -> Vec<(u32, u32, f32)> {
     let scan = Scan::new(context);
     let mut triangles = Vec::new();
     if scan.triangles(stamp, &mut triangles) {
-        scan.footprint(stamp, &triangles, &mut texels);
+        scan.footprint(stamp, &triangles, None, &mut texels);
     }
     texels
 }
@@ -456,12 +472,13 @@ impl<'c, 'a> Scan<'c, 'a> {
         true
     }
 
-    fn footprint(&self, stamp: &Stamp, triangles: &[u32], texels: &mut Vec<(u32, u32, f32)>) -> [f32; 2] {
-        self.gather(self.scan(stamp, triangles, &|_, alpha, _| Some(alpha)), |alpha| *alpha, texels)
+    /// The texels `full` holds at full strength are left out, and the center may then be another.
+    fn footprint(&self, stamp: &Stamp, triangles: &[u32], full: Option<&TileImage>, texels: &mut Vec<(u32, u32, f32)>) -> [f32; 2] {
+        self.gather(self.scan(stamp, triangles, full, &|_, alpha, _| Some(alpha)), |alpha| *alpha, texels)
     }
 
     fn placed_footprint(&self, stamp: &Stamp, triangles: &[u32], texels: &mut Vec<(u32, u32, (f32, Vec3))>) -> [f32; 2] {
-        self.gather(self.scan(stamp, triangles, &|place, alpha, _| Some((alpha, place))), |(alpha, _)| *alpha, texels)
+        self.gather(self.scan(stamp, triangles, None, &|place, alpha, _| Some((alpha, place))), |(alpha, _)| *alpha, texels)
     }
 
     /// Joins a stamp's hits into `texels`, one per texel, and gives its center texel.
@@ -482,8 +499,14 @@ impl<'c, 'a> Scan<'c, 'a> {
         center
     }
 
-    fn scan<T: Send>(&self, stamp: &Stamp, triangles: &[u32], sample: &(impl Fn(Vec3, f32, bool) -> Option<T> + Sync)) -> Vec<TriTexels<T>> {
-        scan_triangles(triangles, |triangle| scan_triangle(self.context, stamp, triangle, (self.fade_lo, self.fade_hi), self.pixels_per_unit, sample))
+    fn scan<T: Send>(
+        &self,
+        stamp: &Stamp,
+        triangles: &[u32],
+        full: Option<&TileImage>,
+        sample: &(impl Fn(Vec3, f32, bool) -> Option<T> + Sync),
+    ) -> Vec<TriTexels<T>> {
+        scan_triangles(triangles, |triangle| scan_triangle(self.context, stamp, triangle, (self.fade_lo, self.fade_hi), self.pixels_per_unit, full, sample))
     }
 }
 
@@ -584,6 +607,7 @@ fn scan_triangle<T>(
     triangle: u32,
     (fade_start_cosine, fade_end_cosine): (f32, f32),
     pixels_per_unit: f32,
+    full: Option<&TileImage>,
     sample: &impl Fn(Vec3, f32, bool) -> Option<T>,
 ) -> Option<TriTexels<T>> {
     if context.mesh.material_of(triangle as usize) != Some(context.material) {
@@ -622,13 +646,14 @@ fn scan_triangle<T>(
     let texel_size = DVec2::new(f64::from(width), f64::from(height));
     let uv_texels = [*uv_a, *uv_b, *uv_c].map(|uv| uv.as_dvec2() * texel_size);
     let edge_slack = uv_edge_slack(width.max(height));
+    let reached = ReachedTexels::of(stamp, context.reach, [*position_a, *position_b, *position_c], uv_texels, (left..right, top..bottom));
 
     let mut texels = Vec::new();
     let mut center = Nearest::new();
     let mut has_non_owner_coverage = false;
 
-    for y in top..bottom {
-        for x in left..right {
+    for y in reached.rows.clone() {
+        for x in reached.row(y) {
             let texel = (y * width + x) as usize;
             let owner = context.gbuf.tri.get(texel).copied().unwrap_or(NO_TRI);
             let [b1, b2] = if owner == triangle {
@@ -647,6 +672,10 @@ fn scan_triangle<T>(
             } else {
                 continue;
             };
+
+            if full.is_some_and(|alpha| alpha.get(x, y)[0] == u16::MAX) {
+                continue;
+            }
 
             let b0 = 1.0 - b1 - b2;
             let position = *position_a * b0 + *position_b * b1 + *position_c * b2;
@@ -1136,6 +1165,55 @@ mod tests {
         assert_eq!(gbuf.tri[center], 1);
         assert_eq!(gbuf.overlaps, 0, "parts that only meet along an edge do not overlap");
         assert!(canvas.alpha.get(128, 128)[0] > 0, "the selected triangle shares the diagonal through this texel center");
+    }
+
+    #[test]
+    fn leaving_out_texels_painted_in_full_changes_nothing() {
+        let plane = primitives::plane(2.0, 4);
+        let (bvh, gbuf) = (Bvh::new(&plane), UvGBuffer::new(&plane, 0, 128, 128).unwrap());
+        let context = RasterCtx {
+            mesh: &plane,
+            bvh: &bvh,
+            gbuf: &gbuf,
+            material: 0,
+            depth: None,
+            eye: Vec3::Y * 3.0,
+            backface_culling: false,
+            angle_fade: (89.0, 90.0),
+            shape: Shape::new(crate::BrushAlpha::Round, None, None, Default::default()),
+            facing: Facing::Any,
+            reach: Reach::Round { slack: 0.0 },
+        };
+        let stamps: Vec<Stamp> = (0..40)
+            .map(|i| Stamp {
+                center: Vec3::new(-0.6 + 0.03 * i as f32, 0.0, 0.1 * (i as f32 * 0.7).sin()),
+                normal: Vec3::Y,
+                tangent: Vec3::X,
+                bitangent: Vec3::Z,
+                radius: 0.25,
+                flow: if i % 3 == 0 { 1.0 } else { 0.4 },
+                hardness: 0.5,
+                depth: 1.0,
+                seed: i,
+                source: None,
+            })
+            .collect();
+        for blending in [StampBlending::Normal, StampBlending::Lighten, StampBlending::Add] {
+            let mut canvas = StrokeCanvas::new(128, 128).with_stamp_blending(blending);
+            rasterize(&mut canvas, &context, &stamps);
+            // the same with every texel of every stamp
+            let mut every = StrokeCanvas::new(128, 128).with_stamp_blending(blending);
+            let mut again = 0;
+            for stamp in &stamps {
+                let texels = footprint(&context, stamp);
+                again += texels.iter().filter(|(x, y, _)| every.alpha.get(*x, *y)[0] == u16::MAX).count();
+                every.add_texels(&gbuf, texels);
+            }
+            assert!(again > 1000, "{blending:?}: the stamps go over texels painted in full: {again}");
+            assert_eq!(canvas.dirty, every.dirty);
+            let differs = (0..128 * 128).map(|i| (i % 128, i / 128)).find(|&(x, y)| canvas.alpha.get(x, y) != every.alpha.get(x, y));
+            assert_eq!(differs, None, "{blending:?}");
+        }
     }
 
     #[test]
@@ -1977,7 +2055,7 @@ mod tests {
 
         let mut texels = 0;
         for t in 0..mesh.triangle_count() as u32 {
-            if let Some((t_texels, _, shared)) = scan_triangle(&context, &stamp, t, (fade_lo, fade_hi), 1.0, &|_, alpha, _| Some(alpha)) {
+            if let Some((t_texels, _, shared)) = scan_triangle(&context, &stamp, t, (fade_lo, fade_hi), 1.0, None, &|_, alpha, _| Some(alpha)) {
                 assert!(!shared, "triangle {t} counts a texel owned by a neighbour as shared-UV");
                 texels += t_texels.len();
             }

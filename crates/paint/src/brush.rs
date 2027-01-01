@@ -4,7 +4,7 @@ use std::sync::Arc;
 
 use serde::{Deserialize, Serialize};
 use texturecraft_compose::ImageRes;
-use texturecraft_compose::minify::Minify;
+use texturecraft_compose::minify::{Minify, PreparedReads};
 use texturecraft_core::MinifiedReads;
 use texturecraft_geom::glam::{Mat3, Vec2, Vec3};
 use texturecraft_texel::noise;
@@ -107,11 +107,12 @@ pub struct Shape<'a> {
 
 /// How a [`Shape`] reads its library alpha.
 #[derive(Clone, Copy)]
+#[expect(clippy::large_enum_variant, reason = "made once per triangle, on the stack")]
 enum Reading {
     /// Bilinearly at one mip level.
     Level(usize),
     /// Over the texel, placed by the stamp's coordinates with y down (two to the image's side).
-    Minified(Minify),
+    Minified(PreparedReads),
 }
 
 impl<'a> Shape<'a> {
@@ -128,7 +129,7 @@ impl<'a> Shape<'a> {
             (Some(img), _) => image_alpha(img, x, y),
             (None, Some(lib)) => match self.reading {
                 Reading::Level(level) => lib.sample(level, x, y),
-                Reading::Minified(minify) => minify.read(Vec2::new(x, -y), |at, level| [lib.sample(level, at.x, -at.y); 4])[0],
+                Reading::Minified(reads) => lib.read(&reads, x, -y),
             },
             (None, None) if self.alpha == BrushAlpha::Round && self.params.roundness < 1.0 => {
                 // Between the square's edge distance (0) and the circle's (1)
@@ -157,7 +158,7 @@ impl<'a> Shape<'a> {
             Some(library) if library.is_from_outside() => {
                 let (sin, cos) = self.rotation;
                 let place = |step: Vec2| Vec2::new((step.x * cos + step.y * sin) / self.params.size_x, (step.x * sin - step.y * cos) / self.params.size_y);
-                Reading::Minified(Minify::new(MinifiedReads::Nine, steps.map(place), Vec2::splat(crate::alphas::BASE as f32 / 2.0)))
+                Reading::Minified(Minify::new(MinifiedReads::Nine, steps.map(place), Vec2::splat(crate::alphas::BASE as f32 / 2.0)).prepared())
             }
             // A shrunk alpha covers fewer texels, so it wants a finer mip level
             Some(library) => Reading::Level(library.level_for(radius * self.params.size_x.min(self.params.size_y))),

@@ -10,6 +10,7 @@ use std::f32::consts::{PI, TAU};
 use std::sync::{Arc, LazyLock, Mutex, OnceLock};
 
 use rayon::prelude::*;
+use texturecraft_compose::minify::PreparedReads;
 use texturecraft_texel::noise;
 
 pub use crate::alpha_control::AlphaControl;
@@ -351,6 +352,40 @@ impl AlphaImage {
         let top = at(x0, y0) + (at(x0 + 1, y0) - at(x0, y0)) * tx;
         let bottom = at(x0, y0 + 1) + (at(x0 + 1, y0 + 1) - at(x0, y0 + 1)) * tx;
         top + (bottom - top) * ty
+    }
+
+    /// The sum of `reads` around the place `(x, y)` in stamp coordinates with y down: the same bits as adding up
+    /// [`AlphaImage::sample`] at each, for a texel in a small part of the time.
+    pub(crate) fn read(&self, reads: &PreparedReads, x: f32, y: f32) -> f32 {
+        // off the image at every read: a pixel of the smallest level past its side, and some for rounding
+        let beyond = reads.farthest() + 1.0 + 1.5 / self.levels.last().map_or(1.0, |(size, _)| *size as f32);
+        if x.abs() > beyond.x || y.abs() > beyond.y {
+            return 0.0;
+        }
+        let mut sum = 0.0;
+        for read in reads.each() {
+            let Some((n, px)) = self.levels.get(read.level).or(self.levels.last()) else { return 0.0 };
+            let (size, n) = (*n as f32, *n);
+            let fx = ((x + read.across.x + read.down.x) * 0.5 + 0.5) * size - 0.5;
+            let fy = (0.5 + (y + read.across.y + read.down.y) * 0.5) * size - 0.5;
+            // all four pixels in the image: the whole part is the integer part (a call to `floor` costs more than the
+            // rest of the read)
+            let last = size - 1.0;
+            let value = if fx >= 0.0 && fy >= 0.0 && fx < last && fy < last {
+                let (x0, y0) = (fx as i32, fy as i32);
+                let (tx, ty) = (fx - x0 as f32, fy - y0 as f32);
+                let at = y0 as usize * n + x0 as usize;
+                let (Some(&[a, b]), Some(&[c, d])) = (px.get(at..).and_then(|p| p.first_chunk()), px.get(at + n..).and_then(|p| p.first_chunk())) else {
+                    continue;
+                };
+                let (top, bottom) = (a + (b - a) * tx, c + (d - c) * tx);
+                top + (bottom - top) * ty
+            } else {
+                self.sample(read.level, x + read.across.x + read.down.x, -(y + read.across.y + read.down.y))
+            };
+            sum += value * read.weight;
+        }
+        sum
     }
 }
 
@@ -905,6 +940,32 @@ fn glyph_segments(strokes: &str) -> Vec<([f32; 2], [f32; 2])> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn prepared_reads_give_the_bits_of_the_reads_one_by_one() {
+        use texturecraft_compose::minify::Minify;
+        use texturecraft_core::MinifiedReads;
+        use texturecraft_geom::glam::Vec2;
+
+        let side = 64;
+        let px: Vec<f32> = (0..side * side).map(|i| ((i * 37 % 101) as f32 / 100.0) * f32::from(u8::from(i % 7 != 0))).collect();
+        let image = AlphaImage::from_pixels(side, side, &px).unwrap();
+        let mut inside = 0;
+        // from a texel finer than a pixel of the image to one wider than its coarsest level's
+        for (k, span) in [0.0005, 0.01, 0.016, 0.03, 0.0625, 0.2, 0.9, 5.0].into_iter().enumerate() {
+            let steps = [Vec2::new(span, 0.3 * span), Vec2::new(-0.2 * span, 1.1 * span)];
+            let minify = Minify::new(MinifiedReads::Nine, steps, Vec2::splat(BASE as f32 / 2.0));
+            let reads = minify.prepared();
+            for i in 0..4000 {
+                // over the image's edges too
+                let at = Vec2::new((i % 63) as f32 / 62.0, (i / 63) as f32 / 62.0) * 2.4 - 1.2 + 0.0007 * k as f32;
+                let one_by_one = minify.read(at, |at, level| [image.sample(level, at.x, -at.y); 4])[0];
+                assert_eq!(image.read(&reads, at.x, at.y).to_bits(), one_by_one.to_bits(), "texels of {span} at {at}");
+                inside += usize::from(one_by_one > 0.0);
+            }
+        }
+        assert!(inside > 10_000, "{inside}");
+    }
 
     #[test]
     fn every_alpha_is_bounded_non_empty_and_deterministic() {

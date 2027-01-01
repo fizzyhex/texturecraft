@@ -120,6 +120,69 @@ impl Minify {
     }
 }
 
+/// The reads of a [`Minify`] one by one, ready for many texels of the same size.
+#[derive(Clone, Copy, Debug)]
+pub struct PreparedReads {
+    reads: [PreparedRead; MOST_READS],
+    count: usize,
+    farthest: Vec2,
+}
+
+/// One bilinear read: at a texel's place, moved by `across` and then by `down`, from mip level `level`.
+#[derive(Clone, Copy, Debug, Default)]
+pub struct PreparedRead {
+    pub across: Vec2,
+    pub down: Vec2,
+    pub level: usize,
+    pub weight: f32,
+}
+
+/// Every read from two levels, and the one of the full image.
+const MOST_READS: usize = 2 * READS.len() + 1;
+
+impl PreparedReads {
+    /// The reads in their order: the sum of their values times their weights, in that order, is what
+    /// [`Minify::read`] gives, bit for bit.
+    pub fn each(&self) -> &[PreparedRead] {
+        self.reads.get(..self.count).unwrap_or(&self.reads)
+    }
+
+    /// How far from the texel's place the farthest reads lie along each axis of the image.
+    pub fn farthest(&self) -> Vec2 {
+        self.farthest
+    }
+}
+
+impl Minify {
+    /// Its reads, worked out once for every texel of this size.
+    pub fn prepared(&self) -> PreparedReads {
+        let mut out = PreparedReads { reads: [PreparedRead::default(); MOST_READS], count: 0, farthest: Vec2::ZERO };
+        let mut add = |read: PreparedRead| {
+            if let Some(slot) = out.reads.get_mut(out.count) {
+                *slot = read;
+                out.count += 1;
+                out.farthest = out.farthest.max(read.across.abs() + read.down.abs());
+            }
+        };
+        if self.share < 1.0 {
+            add(PreparedRead { weight: 1.0 - self.share, ..Default::default() });
+        }
+        if self.share > 0.0 {
+            for &(x, y, weight) in self.reads {
+                let (across, down) = (self.step[0] * x, self.step[1] * y);
+                let weight = self.share * weight / WHOLE;
+                if self.lean < 1.0 {
+                    add(PreparedRead { across, down, level: self.level, weight: weight * (1.0 - self.lean) });
+                }
+                if self.lean > 0.0 {
+                    add(PreparedRead { across, down, level: self.level + 1, weight: weight * self.lean });
+                }
+            }
+        }
+        out
+    }
+}
+
 /// The pixels before and after a bilinear read along an axis of `size` pixels, `first` the one before: the axis goes on
 /// from its start (`wrap`) or stops at its edge pixels.
 pub fn pixel_pair(first: i64, size: usize, wrap: bool) -> [usize; 2] {
