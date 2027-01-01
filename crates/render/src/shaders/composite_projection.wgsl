@@ -529,7 +529,7 @@ fn p1_image_value(op: Operation, samples: P1Samples, footprints: vec3<f32>, uv: 
     if p1_minifies(op) {
         let sides = p1_uv_sides(op, uv, param_word(op, P1_KIND) == P1_KIND_UV_TILE);
         let sampled = p1_minified(image, samples.points[0], op.ext.y, sides.xy, sides.zw, srgb_color).rgb;
-        return p1_decode_value(sampled, op.ids.w, false);
+        return p1_decode_value(op, sampled, false);
     }
 
     // Planes blend in linear space when any of them reads a linear mip
@@ -549,7 +549,7 @@ fn p1_image_value(op: Operation, samples: P1Samples, footprints: vec3<f32>, uv: 
         }
     }
 
-    return p1_decode_value(rgb, op.ids.w, srgb_color && !linear);
+    return p1_decode_value(op, rgb, srgb_color && !linear);
 }
 
 // The image's own alpha at its samples, how much of a content fill it covers under the measured rules (compose Texel::content_alpha)
@@ -569,12 +569,14 @@ fn p1_image_alpha(image: u32, samples: P1Samples) -> f32 {
     return select(0.0, clamp(alpha, 0.0, 1.0), p1_finite(alpha));
 }
 
-fn p1_decode_value(rgb: vec3<f32>, kind: u32, encoded_srgb: bool) -> vec3<f32> {
-    switch kind {
+fn p1_decode_value(op: Operation, rgb: vec3<f32>, encoded_srgb: bool) -> vec3<f32> {
+    switch op.ids.w {
         case 0u: { return select(rgb, p1_linearized(rgb), encoded_srgb); }
         case 1u: { return vec3(dot(rgb, vec3(0.3, 0.59, 0.11))); }
         case 2u: { return vec3(dot(rgb, vec3(0.3, 0.59, 0.11)) * 2.0 - 1.0); }
         case 4u: { return vec3(rgb.r, 1.0 - rgb.g, rgb.b); }
+        case 5u: { return turned_fill_normal(op, rgb); }
+        case 6u: { return turned_fill_normal(op, vec3(rgb.r, 1.0 - rgb.g, rgb.b)); }
         default: { return rgb; }
     }
 }
@@ -1253,7 +1255,7 @@ fn p1_uv_image_fill(layer: Operation, uv: vec2<f32>, with_alpha: bool) -> vec4<f
     if with_alpha {
         alpha = p1_image_alpha(image, p1_one(point));
     }
-    return vec4(p1_decode_value(rgb, kind, srgb_color && !linear), alpha);
+    return vec4(p1_decode_value(layer, rgb, srgb_color && !linear), alpha);
 }
 
 // An image or pattern that uses the full projector or symmetry path, with coverage in alpha.

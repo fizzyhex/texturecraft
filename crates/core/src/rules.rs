@@ -168,14 +168,14 @@ impl MinifiedReads {
     }
 }
 
-/// What a fill turned over the UVs does to the normals of a graph it lays.
+/// What a fill turned over the UVs does to the normals of a graph or an image it lays.
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Hash, Serialize, Deserialize, Default)]
 pub enum FillNormals {
     /// TextureCraft's own: the image turns, its normals keep the directions they are stored with.
     #[default]
     Native,
-    /// Measured: the normals turn with the image. Turns of 90, 135 and 270 degrees were measured, the last one with both
-    /// scales negative; two negative scales alone leave the normals as they are.
+    /// Measured: the normals turn with the image, by the fill's own angle. Mirroring along one axis or both moves the
+    /// image alone: its normals keep their directions, and a mirrored fill that is turned too turns them as any other.
     Turned,
 }
 
@@ -185,11 +185,11 @@ impl FillNormals {
         *self == FillNormals::Native
     }
 
-    /// Degrees a graph's normals turn when laid through `projection`, `None` where they stay as they are. A fill mirrored
-    /// along one axis and the other projections were not measured and stay as they are too.
+    /// Degrees the normals turn when laid through `projection`, `None` where they stay as they are. The other projections
+    /// were not measured and stay as they are too.
     pub fn turn(self, projection: &Projection) -> Option<f32> {
         match projection {
-            Projection::Uv { scale: [across, down], rotation, .. } if self == FillNormals::Turned && *rotation != 0.0 && across * down > 0.0 => Some(*rotation),
+            Projection::Uv { rotation, .. } if self == FillNormals::Turned && *rotation != 0.0 => Some(*rotation),
             _ => None,
         }
     }

@@ -115,9 +115,9 @@ differences) at the measured slope, laid onto the baked normal before the normal
 reads smaller than it is stored is averaged from nine reads a third of the texel apart, colours in linear light
 (`compose::minify`, and the same in the shaders); every image in a document older than format 55 is read once on the
 level of its texel. An image in a normal
-channel is read with green pointing down, as a graph's normal output is. A graph's normals turn with the rotation of a
-fill laid over the UVs (`core::rules::FillNormals`); image fills, fills mirrored along one axis and placed projections
-were not measured and keep the directions they are stored with. Such a project is composited without the
+channel is read with green pointing down, as a graph's normal output is. Normals turn with the rotation of the fill that
+lays them over the UVs, mirrored or not (`core::rules::FillNormals`); mirroring alone leaves their directions, and
+placed projections were not measured and keep the directions as stored. Such a project is composited without the
 stack cache below the edited layer (it keeps no coverage).
 
 ## Locked layers and imported projects

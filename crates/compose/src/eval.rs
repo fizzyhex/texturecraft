@@ -5608,8 +5608,12 @@ impl<'a, 'b> Texel<'a, 'b> {
             ChannelKind::Color if is_srgb_color && !blend_linear => rgb.map(texturecraft_texel::srgb_to_linear),
 
             // Normal channels are OpenGL so a DirectX image's green flips
-            ChannelKind::NormalMap if normal_format == NormalFormat::DirectX => [rgb[0], 1.0 - rgb[1], rgb[2]],
-            ChannelKind::Color | ChannelKind::NormalMap | ChannelKind::Data => rgb,
+            ChannelKind::NormalMap => {
+                let green = if normal_format == NormalFormat::DirectX { 1.0 - rgb[1] } else { rgb[1] };
+                let normal = [rgb[0], green, rgb[2]];
+                self.inp.project.rules.fill_normals.turn(projection).map_or(normal, |degrees| graphs::turn_normal(normal, degrees))
+            }
+            ChannelKind::Color | ChannelKind::Data => rgb,
 
             // Scalar and signed channels read the image's luminance
             ChannelKind::Scalar => [lum(rgb); 3],
@@ -9042,17 +9046,40 @@ mod tests {
     }
 
     #[test]
-    fn measured_rules_turn_the_normals_of_a_turned_graph_fill() {
+    fn measured_rules_turn_the_normals_of_a_turned_fill() {
         // one slope all over, so only its direction can change: right and, a graph's green pointing down, a little down
         let mut graphs = GraphStore::default();
         let key = graphs.add_text("format 3\nsize 16\nnode 1 color r=0.8 g=0.6 b=0.9\noutput out 1\n");
+        // the same slope as an image of either convention
+        let slope = |green: f32| Arc::new(ImageRes::new(1, 1, vec![[0.8, green, 0.9, 1.0]], false));
+        let images = ImageStore::from([("down".to_owned(), slope(0.6)), ("up".to_owned(), slope(0.4))]);
         let normal = |rules: CompositeRules, scale: [f32; 2], rotation: f32| {
-            let mut f = fixture();
-            f.project.rules = rules;
-            f.project.texture_sets[0].channels.push((Channel::Normal, texturecraft_core::ChannelFormat::Rgb16F));
-            graph_fill(&mut f, Channel::Normal, GraphRef::new(key.clone(), "slope"), Projection::Uv { scale, rotation, offset: [0.0; 2] });
-            let [x, y, _] = run_with(&f, &graphs).value(Channel::Normal, 10, 10);
-            Vec2::new(x - 0.5, y - 0.5)
+            let projection = Projection::Uv { scale, rotation, offset: [0.0; 2] };
+            let laid = || {
+                let mut f = fixture();
+                f.project.rules = rules;
+                f.project.texture_sets[0].channels.push((Channel::Normal, texturecraft_core::ChannelFormat::Rgb16F));
+                f
+            };
+            let direction = |composite: &Composite| {
+                let [x, y, _] = composite.value(Channel::Normal, 10, 10);
+                Vec2::new(x - 0.5, y - 0.5)
+            };
+            let mut f = laid();
+            graph_fill(&mut f, Channel::Normal, GraphRef::new(key.clone(), "slope"), projection.clone());
+            let graph = direction(&run_with(&f, &graphs));
+            for (name, normal_format) in [("down", NormalFormat::DirectX), ("up", NormalFormat::OpenGl)] {
+                let mut f = laid();
+                let id = fill_layer(&mut f.project, [0.0; 3], 0.0);
+                if let Some(LayerKind::Fill(fill)) = f.project.layers.get_mut(&id).map(|l| &mut l.kind) {
+                    fill.sources = BTreeMap::from([(Channel::Normal, Source::Image { name: name.to_owned(), normal_format })]);
+                    fill.projection = projection.clone();
+                }
+                f.project.layers.get_mut(&id).unwrap().channels.insert(Channel::Normal, texturecraft_core::ChannelBlend::default());
+                let image = direction(&run_with_images(&f, None, &images));
+                assert!(image.distance(graph) < 0.005, "{normal_format:?} image at {scale:?}, {rotation} degrees: {image}, its graph {graph}");
+            }
+            graph
         };
         let measured = CompositeRules::measured(HeightNormal::Native);
         let unturned = normal(measured, [1.0; 2], 0.0);
@@ -9060,13 +9087,15 @@ mod tests {
 
         for rotation in [90.0f32, 135.0, 270.0] {
             let turned = Vec2::from_angle(rotation.to_radians()).rotate(unturned);
-            for scale in [[2.0, 2.0], [-3.0, -2.0]] {
+            for scale in [[2.0, 2.0], [-3.0, -2.0], [-2.0, 2.0], [2.0, -3.0]] {
                 let got = normal(measured, scale, rotation);
                 assert!(got.distance(turned) < 0.005, "{rotation} degrees at {scale:?}: {got}, not {turned}");
             }
             assert!(normal(CompositeRules::default(), [2.0; 2], rotation).distance(unturned) < 0.005, "TextureCraft's own rules leave it");
         }
-        assert!(normal(measured, [-2.0; 2], 0.0).distance(unturned) < 0.005, "negative scales alone leave it");
+        for scale in [[-2.0, -2.0], [-2.0, 2.0], [2.0, -2.0]] {
+            assert!(normal(measured, scale, 0.0).distance(unturned) < 0.005, "mirroring alone leaves it: {scale:?}");
+        }
     }
 
     #[test]

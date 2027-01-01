@@ -1056,13 +1056,13 @@ fn source_operation(
                 ChannelKind::Scalar => 1,
                 ChannelKind::Signed => 2,
                 ChannelKind::Data => return None,
-                ChannelKind::NormalMap => {
-                    if *normal_format == NormalFormat::DirectX {
-                        4
-                    } else {
-                        3
-                    }
-                }
+                // Turned by the rotation of the fill's UV projection (`FillNormals::turn`): 5 and 6
+                ChannelKind::NormalMap => match (*normal_format, inputs.fill_normals.turn(projection).is_some()) {
+                    (NormalFormat::OpenGl, false) => 3,
+                    (NormalFormat::DirectX, false) => 4,
+                    (NormalFormat::OpenGl, true) => 5,
+                    (NormalFormat::DirectX, true) => 6,
+                },
             };
             op.ids = [0, IMAGE_SOURCE_OPCODE, inputs.materials.register_image(name, fill_projection::image_use(sampling, channel)), kind];
             // A placed projection lays the image with its own words below

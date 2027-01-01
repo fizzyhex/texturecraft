@@ -393,6 +393,14 @@ fn is_graph_image(kind: u32) -> bool {
     return kind >= 8u && kind <= 13u;
 }
 
+// A normal (green up) turned with its UV fill, its own blue kept (compose graphs::turn_normal)
+fn turned_fill_normal(layer: Operation, normal: vec3<f32>) -> vec3<f32> {
+    let xy = normal.xy * 2.0 - 1.0;
+    let turn = layer.projection.xy;
+    let turned = vec2(xy.x * turn.x - xy.y * turn.y, xy.x * turn.y + xy.y * turn.x);
+    return vec3(clamp(turned * 0.5 + 0.5, vec2(0.0), vec2(1.0)), normal.b);
+}
+
 // A UV tile without its image in a tile-image table (TILE_IMAGE_ABSENT in Rust)
 const TILE_IMAGE_ABSENT: u32 = 0xfffffffeu;
 // A decal alpha word naming a list of alpha candidates, or a list entry naming a tile-image table (DECAL_ALPHA_LIST in Rust)
