@@ -32,7 +32,7 @@ pub struct Tap {
     pub weight: f32,
     /// The texel's size in image units, for the prefilter.
     pub footprint: f32,
-    /// The texel's sides across and down in image units (a square of `footprint` where the projection bends).
+    /// The texel's sides across and down in image units (a square of `footprint` on a sphere and through a warp, or without the texel's axes).
     pub sides: [Vec2; 2],
 }
 
@@ -312,9 +312,12 @@ pub fn taps(p: &PlacedProjection, bounds: (Vec3, Vec3), pt: &Point) -> Taps {
             let inside = angle.abs() <= 0.5 * angle_range + 1e-6;
             let cap = *hide_caps && n.y.abs() > CAP_COS;
             let cover = if inside && !cap { vol.clip_coverage(l) * facing_falloff(facing, radial_cos) } else { 0.0 };
-            let footprint = len.max(len / (angle_range * r.max(1e-3))) * place.scale;
             let coords = Vec2::new(0.5 + angle / angle_range, 0.5 - l.y);
-            Taps::one(Tap::square(place.apply(coords), 1.0, footprint), cover)
+            // a step's share of the turn and of the height, each by its own axis of the volume
+            let per_turn = 1.0 / (angle_range * (r * r).max(1e-6));
+            let unrolled = |v: Vec3| Vec2::new((v.x * l.z - v.z * l.x) * per_turn, -v.y);
+            let len = len.max(len / (angle_range * r.max(1e-3)));
+            Taps::one(plane_tap(&place, coords, 1.0, &d, unrolled, len), cover)
         }
         PlacedMode::Warp { depth, grid } => {
             let Ok(surface) = warp::surface_for(grid) else { return Taps::default() };
@@ -394,6 +397,33 @@ mod tests {
             tri(1.0, Volume { offset: [0.25, 0.0, 0.0], size: [0.5; 3], ..Volume::default() }, ImagePlacement { tiling: [2.0, 2.0], ..Default::default() });
         let t = taps(&moved, BOX, &at(Vec3::new(2.4, 0.7, -0.7), Vec3::Z));
         assert!((t.taps[0].uv - Vec2::new(0.5, 0.5)).length() < 1e-5, "{:?}", t.taps[0]);
+    }
+
+    #[test]
+    fn a_cylinder_texel_spans_its_own_share_round_and_along_the_axis() {
+        // a flat, wide cylinder: 0.5 of the scene across, 0.05 high
+        let p = PlacedProjection {
+            mode: PlacedMode::Cylindrical { facing: FacingFalloff::default(), coverage: 360.0, hide_caps: false },
+            volume: Volume { size: [0.5, 0.05, 0.5], ..Volume::default() },
+            image: ImagePlacement::default(),
+            repeat: Repeat::Both,
+        };
+        let bounds = (Vec3::splat(-0.5), Vec3::splat(0.5));
+        for turn in [0.0f32, 30.0, 135.0, -100.0] {
+            let (sin, cos) = turn.to_radians().sin_cos();
+            let out = Vec3::new(sin, 0.0, cos);
+            // one texel round the cylinder, one up it, on a surface of radius 0.25
+            let step = 0.25 * 1e-3;
+            let pt = Point { axes: [Vec3::new(cos, 0.0, -sin) * step, Vec3::Y * step], world_len: step, ..at(out * 0.25, out) };
+            let Taps { taps: [tap, ..], .. } = taps(&p, bounds, &pt);
+            let round = 1e-3 / std::f32::consts::TAU;
+            let along = step / 0.05;
+            assert!((tap.sides[0] - Vec2::new(round, 0.0)).length() < 1e-6, "{turn}: {:?}", tap.sides);
+            assert!((tap.sides[1] - Vec2::new(0.0, -along)).length() < 1e-6, "{turn}: {:?}", tap.sides);
+            // the sides are how far the image coordinate moves
+            let moved = taps(&p, bounds, &Point { pos: pt.pos + pt.axes[0], ..pt }).taps[0].uv - tap.uv;
+            assert!((moved - tap.sides[0]).length() < 1e-6, "{turn}: {moved:?}");
+        }
     }
 
     #[test]
