@@ -4279,7 +4279,7 @@ mod procedural_tests {
             composite_tiles(&inputs, &mut cpu, &[(0, 0)]);
             let expected = tile_bytes(&cpu, &baked, texturecraft_core::AoMixing::Multiply, DisplayKind::Normal, 0, 0);
             let (_, _, actual) = Readback::blocking(&gpu.device, &gpu.queue, gpu.renderer.display_textures()[0][DisplayKind::Normal as usize]).unwrap();
-            let decode = |bytes: &[u8]| -> Vec<f32> { bytes.chunks_exact(2).map(|half| half::f16::from_le_bytes([half[0], half[1]]).to_f32()).collect() };
+            let decode = |bytes: &[u8]| -> Vec<f32> { bytes.as_chunks::<2>().0.iter().map(|half| half::f16::from_le_bytes(*half).to_f32()).collect() };
             (decode(&actual), decode(&expected))
         };
 
