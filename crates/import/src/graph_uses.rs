@@ -38,9 +38,13 @@ pub const NOT_COMPUTED: &str = "compiled graphs are kept as placeholders";
 /// system inputs (`$pixelsize`) are values the project stores, as any parameter.
 const SEED_INPUT: &str = "$randomseed";
 const SIZE_INPUT: &str = "$outputsize";
-/// What a graph input reads from a mesh map slot that holds no map: white (measured on a set with no mesh maps, whose
-/// "light" masks came out full where white feeds them and empty where black does).
-const EMPTY_MESH_MAP: [f32; 3] = [1.0; 3];
+/// What a graph input reads from a mesh map slot that holds no map, in a document of format `version`. It follows the app
+/// that rendered the stored result, which the format stands for: white in documents of formats 75 to 82, black in one of
+/// format 92 and in an older document the current app renders again. No document between the two reads an empty slot, so
+/// the change is put at the first format known to read black.
+fn empty_mesh_map(version: u32) -> (GraphInput, &'static str) {
+    if version < 92 { (GraphInput::Constant([1.0; 3]), "white") } else { (GraphInput::Constant([0.0; 3]), "black") }
+}
 
 /// Whether the import runs the project's graphs or keeps them as placeholders.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
@@ -166,8 +170,9 @@ impl Cook<'_, '_> {
                 // a mesh map input on an empty slot reads what the original reads there, not the map the project may
                 // bake later
                 Some(ProjectSource::Bitmap(b)) if matches!(mesh_map_alias(&b.url, self.input.mesh_maps), MeshMapAlias::Unassigned(_)) => {
-                    self.status.and(&Status::approximated("a graph input on an empty mesh map slot read as white"));
-                    Some(GraphInput::Constant(EMPTY_MESH_MAP))
+                    let (value, shade) = empty_mesh_map(self.input.format_version);
+                    self.status.and(&Status::approximated(format!("a graph input on an empty mesh map slot read as {shade}")));
+                    Some(value)
                 }
                 Some(ProjectSource::Reference(rs)) if anchor_read(self.anchors, rs).is_some() => match reads.anchors && depth == 0 {
                     true => self.anchor(rs),
@@ -212,7 +217,7 @@ impl Cook<'_, '_> {
     /// texture space).
     fn bitmap(&mut self, url: &str) -> Option<GraphInput> {
         let url = match mesh_map_alias(url, self.input.mesh_maps) {
-            MeshMapAlias::Unassigned(_) => return Some(GraphInput::Constant(EMPTY_MESH_MAP)),
+            MeshMapAlias::Unassigned(_) => return Some(empty_mesh_map(self.input.format_version).0),
             MeshMapAlias::Assigned(u) => u,
             MeshMapAlias::Unknown => {
                 self.block(Blocker::feature("mesh-map-alias", "graph input from an unknown mesh map slot"));
@@ -745,7 +750,7 @@ mod tests {
     }
 
     #[test]
-    fn a_mesh_map_input_on_an_empty_slot_reads_white() {
+    fn a_mesh_map_input_on_an_empty_slot_reads_white_or_from_format_92_black() {
         use texturecraft_import_reader::model::BitmapSource;
         let d = graph("light", &["world_space_normals", "position"], &["output"]);
         let mut p = procedural("light");
@@ -753,10 +758,15 @@ mod tests {
         p.inputs = vec![input("position", slot)];
         let lib = library(vec![("light", d)]);
         // the set lists no mesh map slots at all (`mesh_maps` empty): the original reads the slot as empty
-        let g = with(Some(&lib), |i, a| mask_generator(i, a, &source(p), Projection::default()));
-        let EffectKind::Graph { graph: r, .. } = &g.effect else { panic!("a graph effect: {g:?}") };
-        assert_eq!(r.inputs[&1], GraphInput::Constant([1.0; 3]));
-        assert_eq!(r.inputs[&0], GraphInput::Baked(texturecraft_core::BakedMap::WorldNormal), "nothing feeds it: the map of its name");
+        for (format_version, value) in [(81, 1.0), (92, 0.0)] {
+            let g = with(Some(&lib), |i, a| {
+                let input = SetInput { format_version, ..*i };
+                mask_generator(&input, a, &source(p.clone()), Projection::default())
+            });
+            let EffectKind::Graph { graph: r, .. } = &g.effect else { panic!("a graph effect: {g:?}") };
+            assert_eq!(r.inputs[&1], GraphInput::Constant([value; 3]), "format {format_version}");
+            assert_eq!(r.inputs[&0], GraphInput::Baked(texturecraft_core::BakedMap::WorldNormal), "nothing feeds it: the map of its name");
+        }
     }
 
     #[test]
