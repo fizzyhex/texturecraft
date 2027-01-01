@@ -34,10 +34,10 @@ use crate::status::Status;
 /// Why graph uses are placeholders when graphs are kept, for the effect's `reason`.
 pub const NOT_COMPUTED: &str = "compiled graphs are kept as placeholders";
 
-/// File data: the parameter that is a graph's random seed, and the parameters graphs take from their host, not from a
-/// value (they start with this).
+/// File data: the parameter that is a graph's random seed, and the one that is the size the host renders at. The other
+/// system inputs (`$pixelsize`) are values the project stores, as any parameter.
 const SEED_INPUT: &str = "$randomseed";
-const SYSTEM_PREFIX: char = '$';
+const SIZE_INPUT: &str = "$outputsize";
 /// What a graph input reads from a mesh map slot that holds no map: white (measured on a set with no mesh maps, whose
 /// "light" masks came out full where white feeds them and empty where black does).
 const EMPTY_MESH_MAP: [f32; 3] = [1.0; 3];
@@ -122,7 +122,7 @@ impl Cook<'_, '_> {
             match (t.identifier.as_str(), &t.value) {
                 (SEED_INPUT, TweakValue::Int(v)) => r.seed = *v as u32,
                 (SEED_INPUT, TweakValue::Floats(v)) => r.seed = v.first().copied().filter(|x| x.is_finite()).map_or(0, |x| x as i64 as u32),
-                (id, _) if id.starts_with(SYSTEM_PREFIX) => {}
+                (SIZE_INPUT, _) => {}
                 (id, value) => {
                     if let Some(v) = tweak_value(value) {
                         r.params.insert(id.to_string(), v);
@@ -508,7 +508,7 @@ fn grey_recipe(
     for t in &p.tweaks {
         match (t.identifier.as_str(), &t.value) {
             (SEED_INPUT, TweakValue::Int(v)) => r.seed = *v as u32,
-            (id, _) if id.starts_with(SYSTEM_PREFIX) => {}
+            (SIZE_INPUT, _) => {}
             (id, value) => {
                 if let Some(v) = tweak_value(value) {
                     r.params.insert(id.to_string(), v);
@@ -681,6 +681,7 @@ mod tests {
             Tweak { identifier: "tint".into(), value: TweakValue::Floats(vec![0.25, 0.5, 0.75]) },
             Tweak { identifier: "on".into(), value: TweakValue::Int(1) },
             Tweak { identifier: "label".into(), value: TweakValue::Text("x".into()) },
+            Tweak { identifier: "$pixelsize".into(), value: TweakValue::Floats(vec![1.0, 1.0]) },
         ];
         let lib = library(vec![("wood", graph("wood text", &[], &["basecolor", "rough", "opacity"]))]);
         let fill = with(Some(&lib), |i, a| fill_sources(i, a, &source(p), &[Channel::BaseColor, Channel::Roughness, Channel::Metallic])).unwrap();
@@ -694,6 +695,8 @@ mod tests {
         assert_eq!(rough.params.get("tint"), Some(&GraphValue::Vector(vec![0.25, 0.5, 0.75])));
         assert_eq!(rough.params.get("on"), Some(&GraphValue::Int(1)));
         assert!(!rough.params.contains_key("$outputsize"), "the size is the texture set's");
+        assert!(!rough.params.contains_key("$randomseed"), "the seed is its own");
+        assert_eq!(rough.params.get("$pixelsize"), Some(&GraphValue::Vector(vec![1.0, 1.0])), "graphs scale their blurs by it");
         assert_eq!(rough.params.get("label"), Some(&GraphValue::Text("x".into())), "text tweaks pass through");
         let base = graph_of(&fill.sources[&Channel::BaseColor]);
         assert_eq!(GraphRef { output: None, ..base.clone() }, GraphRef { output: None, ..rough.clone() }, "the channels share one render");
