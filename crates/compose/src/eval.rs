@@ -313,14 +313,14 @@ impl Inputs<'_> {
             return None;
         }
         let use_ = GraphUse { set: self.ts, id, channel };
+        let env = RenderEnv { signed: channel.is_some_and(|c| g.gives_signed(c)), ..self.render_env() };
         let size = (self.gbuf.width, self.gbuf.height);
         let count = self.tile_grid().map_or(1, |grid| grid.cols * grid.rows);
         let tiles = cooked_per_uv_tile(g, projection, count).then(|| uv_tiles_in(self, (0, 0, size.0, size.1))).flatten();
         if let Some(tiles) = tiles {
             let tiles: Vec<TileCook> = tiles.into_iter().map(|tile| tile_cook(self, g, &[], (0, 0, size.0), tile)).collect();
-            return self.graphs.cook_tiles_for(use_, g, &self.render_env(), size, &tiles);
+            return self.graphs.cook_tiles_for(use_, g, &env, size, &tiles);
         }
-        let env = self.render_env();
         let given = self.mesh_given(g, (0, 0, size.0, size.1), env.size);
         self.graphs.cook_for(use_, g, &env, &given)
     }
@@ -3135,8 +3135,7 @@ fn graph_region(
         let mut env = inp.render_env();
         // height through an output holding floating point values is read and given as it is (measured: a filter
         // multiplying the height by 1.296 leaves the flat surface where it was)
-        env.signed =
-            own.is_some_and(|c| c.kind() == ChannelKind::Signed && graph.output_for(c).flatten().is_some_and(|output| graph.float_outputs.contains(output)));
+        env.signed = own.is_some_and(|c| graph.gives_signed(c));
         let [across, down] = env.size;
         let working = inp.graphs.working_inputs(&graph.key);
         let signed_inputs = inp.graphs.signed_inputs(graph);
@@ -8414,6 +8413,43 @@ mod tests {
         // The coverage passes through it as well (doubled, it stays whole): a quarter of the height covers a quarter
         let quarter = laid_by(&text.replace("f_float v=2", "f_float v=0.25"), true, 0.8);
         assert!((quarter - 0.8 * 0.25 * 0.25).abs() < 1e-3, "{quarter}");
+    }
+
+    #[test]
+    fn a_height_fill_reads_a_floating_point_output_as_signed_height() {
+        // the values of a graph giving `value` through both outputs, laid as height and as roughness
+        let laid = |value: f32, floats: &[&str], coverage: bool| {
+            let mut graphs = GraphStore::default();
+            let text = format!(
+                "format 3\nsize 64\nsubgraph fn1\nmeta kind \"function\"\nmeta float32 \"1\"\nnode 2 f_float v={value}\nnode 1 f_out in=@2\nend\n\
+                 node 1 pixel_processor fn=\"fn1\"\noutput result 1\noutput cover 1\n"
+            );
+            let mut graph = GraphRef::new(graphs.add_text(&text), "Value");
+            graph.output = Some("result".into());
+            graph.keep = ["cover".to_string(), "result".to_string()].into();
+            graph.float_outputs = floats.iter().map(ToString::to_string).collect();
+            graph.alpha_output = coverage.then(|| "cover".into());
+            let mut f = fixture();
+            let id = fill_layer(&mut f.project, [0.25; 3], 0.0);
+            let layer = f.project.layer_mut(id).unwrap();
+            layer.channels.insert(Channel::Height, ChannelBlend { mode: BlendMode::Normal, opacity: 1.0 });
+            if let LayerKind::Fill(fill) = &mut layer.kind {
+                fill.sources.insert(Channel::Height, Source::Graph(Box::new(graph.clone())));
+                fill.sources.insert(Channel::Roughness, Source::Graph(Box::new(graph)));
+            }
+            let out = run_with(&f, &graphs);
+            [out.value(Channel::Height, 5, 5)[0], out.value(Channel::Roughness, 5, 5)[0]]
+        };
+        let near = |a: [f32; 2], b: [f32; 2]| a.iter().zip(b).all(|(a, b)| (a - b).abs() < 1e-3);
+        for value in [0.2, 0.0, -0.25] {
+            let got = laid(value, &["result"], false);
+            assert!(near(got, [value, value.max(0.0)]), "{value}: {got:?}");
+        }
+        let fixed = laid(0.2, &[], false);
+        assert!(near(fixed, [-0.6, 0.2]), "laid over 0..1, 0.5 the flat surface: {fixed:?}");
+        // its coverage is no height: a fifth covers a fifth
+        let covered = laid(0.2, &["cover", "result"], true);
+        assert!((covered[0] - 0.2 * 0.2).abs() < 1e-3, "{covered:?}");
     }
 
     #[test]

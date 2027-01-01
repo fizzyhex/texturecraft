@@ -18,7 +18,7 @@ use rayon::prelude::*;
 use texturecraft_compose::graphs::{RenderEnv, at_texel, graph_to_channel};
 use texturecraft_compose::{Cooked, GraphStore, ImageRes};
 use texturecraft_core::strokes::{MaskGrey, StrokeGraph};
-use texturecraft_core::{ChannelKind, GraphInput, GraphRef, lum};
+use texturecraft_core::{Channel, ChannelKind, GraphInput, GraphRef, lum};
 
 use super::tip::TIP_SIDE;
 use super::{ReplayJob, ReplayStep};
@@ -140,6 +140,23 @@ fn image_value(image: &ImageRes, kind: ChannelKind, s: [f32; 4]) -> ([f32; 3], f
     (v, a)
 }
 
+/// A graph source as it is rendered.
+#[derive(Clone, PartialEq)]
+struct SourceRender {
+    graph: StrokeGraph,
+    /// Read in the dabs' squares, so rendered at a tip's side ([`stamps`]).
+    stamped: bool,
+    /// Height through a floating point output ([`GraphRef::gives_signed`]), kept as a signed cook.
+    signed: bool,
+}
+
+impl SourceRender {
+    /// `graph` painted into `channel` (`None`: a mask).
+    fn of(graph: &StrokeGraph, channel: Option<Channel>, stamped: bool) -> Self {
+        SourceRender { graph: graph.clone(), stamped, signed: channel.is_some_and(|c| graph.graph.gives_signed(c)) }
+    }
+}
+
 /// The graph sources of `step`.
 fn graphs_of(step: &ReplayStep) -> impl Iterator<Item = &StrokeGraph> {
     step.sources.iter().map(|(_, source, _)| source).chain(&step.mask_source).filter_map(|source| match source {
@@ -169,19 +186,23 @@ type Rendered = Result<(String, Arc<Cooked>), String>;
 /// another). A graph nesting another renders after them, alone: a render that holds a graph's slot while it waits for
 /// the store's memory budget can wait on a render nesting that graph.
 pub fn render(jobs: &mut [ReplayJob], store: &GraphStore, env: &RenderEnv) {
-    let mut graphs: Vec<(StrokeGraph, bool)> = Vec::new();
+    let mut graphs: Vec<SourceRender> = Vec::new();
     for step in jobs.iter().flat_map(|j| &j.steps) {
         let stamped = stamps(step);
-        for graph in graphs_of(step) {
-            if !graphs.iter().any(|(g, s)| *s == stamped && g == graph) {
-                graphs.push((graph.clone(), stamped));
+        for (channel, source) in step.sources.iter().map(|(c, source, _)| (Some(*c), source)).chain(step.mask_source.iter().map(|source| (None, source))) {
+            let ReplaySource::Graph(graph) = source else { continue };
+            let render = SourceRender::of(graph, channel, stamped);
+            if !graphs.contains(&render) {
+                graphs.push(render);
             }
         }
     }
-    let renders: Vec<(usize, bool, GraphRef)> = graphs.iter().enumerate().flat_map(|(i, (g, s))| renders(g, *s).into_iter().map(move |r| (i, *s, r))).collect();
-    let stamp_env = RenderEnv { baked: env.baked, images: env.images, size: [TIP_SIDE as usize; 2], signed: env.signed };
-    let cook = |(_, stamped, graph): &(usize, bool, GraphRef)| {
-        store.cook(graph, if *stamped { &stamp_env } else { env }, &[]).map_err(|why| format!("brush source \"{}\" did not render: {why}", graph.name))
+    let renders: Vec<(usize, &SourceRender, GraphRef)> =
+        graphs.iter().enumerate().flat_map(|(i, of)| renders(&of.graph, of.stamped).into_iter().map(move |r| (i, of, r))).collect();
+    let cook = |(_, of, graph): &(usize, &SourceRender, GraphRef)| {
+        let size = if of.stamped { [TIP_SIDE as usize; 2] } else { env.size };
+        let env = RenderEnv { size, signed: of.signed, ..*env };
+        store.cook(graph, &env, &[]).map_err(|why| format!("brush source \"{}\" did not render: {why}", graph.name))
     };
     let nests = |graph: &GraphRef| graph.inputs.values().any(|input| matches!(input, GraphInput::Nested(_)));
     let mut rendered: Vec<Option<Rendered>> = renders.par_iter().map(|r| (!nests(&r.2)).then(|| cook(r))).collect();
@@ -191,12 +212,12 @@ pub fn render(jobs: &mut [ReplayJob], store: &GraphStore, env: &RenderEnv) {
         }
     }
     let mut stamps_of: Vec<Result<Vec<Arc<Cooked>>, String>> = graphs.iter().map(|_| Ok(Vec::new())).collect();
-    for ((i, stamped, _), cooked) in renders.iter().zip(rendered) {
-        let (Some(of), Some(cooked), Some((graph, _))) = (stamps_of.get_mut(*i), cooked, graphs.get(*i)) else { continue };
+    for ((i, render, _), cooked) in renders.iter().zip(rendered) {
+        let (Some(of), Some(cooked)) = (stamps_of.get_mut(*i), cooked) else { continue };
         match cooked {
             // the renders of a cycle are held by the strokes alone: nothing else reads them, and they are many
             Ok((key, cooked)) => {
-                if *stamped && graph.cycle.is_some() {
+                if render.stamped && render.graph.cycle.is_some() {
                     store.forget(&key);
                 }
                 if let Ok(of) = of {
@@ -208,9 +229,11 @@ pub fn render(jobs: &mut [ReplayJob], store: &GraphStore, env: &RenderEnv) {
     }
     for step in jobs.iter_mut().flat_map(|j| j.steps.iter_mut()) {
         let stamped = stamps(step);
-        for source in step.sources.iter_mut().map(|(_, source, _)| source).chain(step.mask_source.as_mut()) {
+        let sources = step.sources.iter_mut().map(|(c, source, _)| (Some(*c), source)).chain(step.mask_source.as_mut().map(|source| (None, source)));
+        for (channel, source) in sources {
             let ReplaySource::Graph(graph) = source else { continue };
-            let Some(stamps) = graphs.iter().position(|(g, s)| *s == stamped && *g == **graph).and_then(|i| stamps_of.get(i)) else { continue };
+            let render = SourceRender::of(graph, channel, stamped);
+            let Some(stamps) = graphs.iter().position(|g| *g == render).and_then(|i| stamps_of.get(i)) else { continue };
             let (output, alpha) = (graph.graph.output.clone(), graph.graph.alpha_output.clone());
             *source = match stamps {
                 Err(why) => ReplaySource::Failed(why.clone()),
