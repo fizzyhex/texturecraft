@@ -22,8 +22,9 @@ use texturecraft_geom::glam::{Mat3, Vec2, Vec3};
 
 /// Half the side of a volume in local coordinates.
 const HALF: f32 = 0.5;
-/// Below this the normal's share along a cylinder's axis counts as a cap (45°).
-const CAP_COS: f32 = std::f32::consts::FRAC_1_SQRT_2;
+/// From this share of the normal along a cylinder's axis on, a surface counts as a cap (within 60° of the axis). Measured
+/// on fresh renders, the same for stretched volumes.
+const CAP_COS: f32 = 0.5;
 /// One sample position in the projected image.
 #[derive(Clone, Copy, Debug, Default, PartialEq)]
 pub struct Tap {
@@ -311,7 +312,7 @@ pub fn taps(p: &PlacedProjection, bounds: (Vec3, Vec3), pt: &Point) -> Taps {
             let r = (l.x * l.x + l.z * l.z).sqrt();
             let radial_cos = if n != Vec3::ZERO && r > 1e-9 { (n.x * l.x + n.z * l.z) / r } else { 1.0 };
             let inside = angle <= angle_range + 1e-6;
-            let cap = *hide_caps && n.y.abs() > CAP_COS;
+            let cap = *hide_caps && n.y.abs() >= CAP_COS;
             let cover = if inside && !cap { vol.clip_coverage(l) * facing_falloff(facing, radial_cos) } else { 0.0 };
             let coords = Vec2::new(angle / angle_range, 0.5 - l.y);
             // a step's share of the turn and of the height, each by its own axis of the volume
@@ -466,6 +467,12 @@ mod tests {
         assert!((front.taps[0].uv.x - 0.5).abs() < 1e-5);
         assert_eq!(taps(&p, b, &at(Vec3::new(0.0, 0.0, -0.4), -Vec3::Z)).coverage, 0.0, "behind");
         assert_eq!(taps(&p, b, &at(Vec3::new(0.0, 0.5, 0.2), Vec3::Y)).coverage, 0.0, "cap");
+        // a surface counts as a cap from 60 degrees off the axis on
+        for (degrees, covered) in [(59.0f32, 0.0), (61.0, 1.0)] {
+            let (sin, cos) = degrees.to_radians().sin_cos();
+            let slope = taps(&p, b, &at(Vec3::new(0.0, 0.1, 0.4), Vec3::new(0.0, cos, sin)));
+            assert_eq!(slope.coverage, covered, "{degrees} degrees off the axis");
+        }
         let s = PlacedProjection { mode: PlacedMode::Spherical, ..p };
         let top = taps(&s, b, &at(Vec3::new(0.0, 0.4, 0.0), Vec3::Y));
         assert!(top.taps[0].uv.y.abs() < 1e-5, "{:?}", top.taps[0]);
