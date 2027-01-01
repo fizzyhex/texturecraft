@@ -73,10 +73,16 @@
         <RegistryValue Root="HKMU" Key="Software\Classes\.$(var.Ext)\OpenWithProgids" Name="TextureCraft.Mesh" Value="" Type="string" />
         <?endforeach?>
 
+        <!-- Project files TextureCraft imports: under "Open with" only, their own app stays the default. -->
+        <ProgId Id="TextureCraft.Import" Description="Project to import" Icon="TextureCraftExe" IconIndex="0" />
+        <RegistryValue Root="HKMU" Key="Software\Classes\TextureCraft.Import\shell\open\command" Value="&quot;[#TextureCraftExe]&quot; &quot;%1&quot;" Type="string" />
+        <RegistryValue Root="HKMU" Key="Software\Classes\.spp\OpenWithProgids" Name="TextureCraft.Import" Value="" Type="string" />
+
         <!-- "Open with" app list and the Run dialog (Win+R "texturecraft"). -->
         <RegistryValue Root="HKMU" Key="Software\Classes\Applications\texturecraft.exe" Name="FriendlyAppName" Value="TextureCraft" Type="string" />
         <RegistryValue Root="HKMU" Key="Software\Classes\Applications\texturecraft.exe\shell\open\command" Value="&quot;[#TextureCraftExe]&quot; &quot;%1&quot;" Type="string" />
         <RegistryValue Root="HKMU" Key="Software\Classes\Applications\texturecraft.exe\SupportedTypes" Name=".tcraft" Value="" Type="string" />
+        <RegistryValue Root="HKMU" Key="Software\Classes\Applications\texturecraft.exe\SupportedTypes" Name=".spp" Value="" Type="string" />
         <?foreach Ext in $(var.MeshExtensions)?>
         <RegistryValue Root="HKMU" Key="Software\Classes\Applications\texturecraft.exe\SupportedTypes" Name=".$(var.Ext)" Value="" Type="string" />
         <?endforeach?>
