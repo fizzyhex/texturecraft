@@ -4075,6 +4075,69 @@ mod procedural_tests {
         }
     }
 
+    /// A graph's floating point output laid as height by a fill ([`texturecraft_core::GraphRef::gives_signed`]).
+    #[test]
+    fn a_height_fill_of_a_floating_point_output_matches_the_cpu() {
+        use texturecraft_compose::{
+            BakedMaps, GraphStore,
+            display::tile_bytes,
+            eval::{Composite, Inputs, composite_tiles, prepare_texture_set_graphs},
+        };
+        use texturecraft_core::GraphRef;
+
+        let mut gpu = Headless::for_required_tests();
+        let mesh = Arc::new(primitives::plane(1.0, 1));
+        let gbuf = Arc::new(UvGBuffer::new(&mesh, 0, TILE, TILE).unwrap());
+        let mut graphs = GraphStore::default();
+        for (value, float, expected) in [(0.2, true, 0.2), (-0.25, true, -0.25), (0.2, false, -0.6)] {
+            let text = format!(
+                "format 3\nsize 64\nsubgraph fn1\nmeta kind \"function\"\nmeta float32 \"1\"\nnode 2 f_float v={value}\nnode 1 f_out in=@2\nend\n\
+                 node 1 pixel_processor fn=\"fn1\"\noutput result 1\n"
+            );
+            let mut graph = GraphRef::new(graphs.add_text(&text), "Value");
+            graph.output = Some("result".into());
+            graph.float_outputs = float.then(|| "result".to_string()).into_iter().collect();
+            let channels = [Channel::Height];
+            let mut project = Project::new("Signed fill", "builtin:plane");
+            project.texture_sets.push(TextureSet::new("Plane", 0, TILE));
+            let id = project.alloc_id();
+            let fill = Fill { sources: BTreeMap::from([(Channel::Height, Source::Graph(Box::new(graph)))]), ..Default::default() };
+            project.insert_layer(0, Layer::new(id, "Fill", LayerKind::Fill(fill), &channels), None, true).unwrap();
+            let (pixels, baked, images) = (PixelStore::default(), BakedMaps::default(), ImageStore::default());
+            let inputs = Inputs {
+                project: &project,
+                ts: 0,
+                mesh: &mesh,
+                gbuf: &gbuf,
+                pixels: &pixels,
+                baked: &baked,
+                block_scales: project.texture_sets[0].block_scales(),
+                preview: None,
+                images: &images,
+                graphs: &graphs,
+                bounds: mesh.bounds(),
+            };
+            prepare_texture_set_graphs(&inputs);
+            let mut program = CompositeProgram::try_compile_inputs(&inputs, None).unwrap();
+            program.set_surface_inputs(&mesh, &gbuf, Some(&baked)).unwrap();
+            let mut cpu = Composite::new(&channels, TILE);
+            composite_tiles(&inputs, &mut cpu, &[(0, 0)]);
+            let value = cpu.value(Channel::Height, 10, 10)[0];
+            assert!((value - expected).abs() < 2e-3, "CPU, float {float}: {value}, expected {expected}");
+
+            let Some(gpu) = &mut gpu else { continue };
+            gpu.renderer.set_texture_sets(&gpu.device, &gpu.queue, &[((TILE, TILE), 0)], 1);
+            gpu.renderer.composite_on_gpu(&gpu.device, &gpu.queue, 0, &program).unwrap();
+            let bytes = tile_bytes(&cpu, &baked, texturecraft_core::AoMixing::Multiply, DisplayKind::Height, 0, 0);
+            let (_, _, actual) = Readback::blocking(&gpu.device, &gpu.queue, gpu.renderer.display_textures()[0][DisplayKind::Height as usize]).unwrap();
+            assert_eq!(actual.len(), bytes.len());
+            for (index, (gpu, cpu)) in actual.as_chunks::<8>().0.iter().zip(bytes.as_chunks::<8>().0).enumerate() {
+                let [gpu, cpu] = [gpu, cpu].map(|texel| half::f16::from_le_bytes([texel[0], texel[1]]).to_f32());
+                assert!((gpu - cpu).abs() <= 2e-3, "expected {expected}, texel {index}: GPU {gpu}, CPU {cpu}");
+            }
+        }
+    }
+
     #[test]
     fn authored_material_images_match_cpu_projections_and_decal_coverage() {
         use texturecraft_compose::{

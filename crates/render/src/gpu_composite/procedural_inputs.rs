@@ -3,6 +3,7 @@ use super::{
     NeighbourhoodFilter, Operation, Zeroable,
 };
 use super::{Arc, BTreeMap, Channel, CompositeGraphs, Cooked, GRAPH_OUTPUT_PENDING, GraphRef, GraphUse, LayerId, generator_p2, gpu_curvature, p3b};
+use texturecraft_compose::graphs::RenderEnv;
 
 use texturecraft_core::{MinifiedReads, TileGrid, UDIM_RANGE};
 
@@ -126,8 +127,10 @@ impl<'a> ProceduralInputs<'a> {
         if dynamic && !inputs.prepared_stack {
             return Err(GRAPH_OUTPUT_PENDING);
         }
+        // height through a floating point output, as the CPU cooks it
+        let env = RenderEnv { signed: owner.1.is_some_and(|c| graph.gives_signed(c)), ..inputs.env };
         let saved = (dynamic || inputs.saved_snapshot).then(|| inputs.store.use_cook_key(&use_)).flatten();
-        let key = if dynamic { saved } else { saved.or_else(|| inputs.store.cook_key(graph, &inputs.env, &[])) };
+        let key = if dynamic { saved } else { saved.or_else(|| inputs.store.cook_key(graph, &env, &[])) };
         let Some(mut key) = key else {
             return if dynamic && inputs.store.has_problem(&use_) { Ok(None) } else { Err(GRAPH_OUTPUT_PENDING) };
         };

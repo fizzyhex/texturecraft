@@ -425,7 +425,7 @@ pub fn at_texel(img: &TileImage, x: u32, y: u32, size: (u32, u32)) -> [f32; 4] {
 
 /// A graph's value as channel `kind` holds it. Colour: the graph's display (sRGB) values made linear, unless the output
 /// is declared linear. Data (user channels): as the graph gives it. Height: the graph's 0..1 over the signed −1..1,
-/// 0.5 the flat surface (a filter giving floating point values has them laid so by its cook, [`RenderEnv::signed`]).
+/// 0.5 the flat surface (a graph giving floating point values has them laid so by its cook, [`RenderEnv::signed`]).
 /// Normal: green flipped (a graph's normals point green down) and blue rebuilt from red and green as a unit normal's.
 pub fn graph_to_channel(kind: ChannelKind, v: [f32; 4], linear: bool) -> [f32; 3] {
     match kind {
@@ -460,9 +460,9 @@ pub struct RenderEnv<'a> {
     pub images: &'a ImageStore,
     /// Texels across and down the graph is rendered at.
     pub size: [usize; 2],
-    /// The graph filters a signed channel (height) through one of its [`GraphRef::float_outputs`]: what it reads of the
-    /// stack and what it gives are laid over 0..1 (as a cook keeps them) only outside the graph, which sees the signed
-    /// values.
+    /// The graph gives a signed channel (height) one of its [`GraphRef::float_outputs`] ([`GraphRef::gives_signed`]):
+    /// what it reads of the stack and what it gives are laid over 0..1 (as a cook keeps them) only outside the graph,
+    /// which sees the signed values. A source's coverage ([`GraphRef::alpha_output`]) is 0..1 as it is.
     pub signed: bool,
 }
 
@@ -1086,6 +1086,9 @@ impl GraphStore {
             g.float_outputs.iter().for_each(|o| {
                 h.str(o);
             });
+            if let Some(coverage) = g.alpha_output.as_deref().filter(|o| g.float_outputs.contains(*o)) {
+                h.str("coverage").str(coverage);
+            }
         }
         for (k, t) in given {
             h.u64(u64::from(*k)).u64(t.w as u64).u64(t.h as u64);
@@ -1453,7 +1456,8 @@ impl GraphStore {
         };
         let mut outs = evaluate(&graph, &ec, size[0], images, given, &names)?;
         if env.signed {
-            outs.iter_mut().filter(|(name, _)| g.float_outputs.contains(*name)).for_each(|(_, t)| per_value(t, |v| (v + 1.0) * 0.5));
+            let coverage = g.alpha_output.as_deref();
+            outs.iter_mut().filter(|(name, _)| g.float_outputs.contains(*name) && coverage != Some(*name)).for_each(|(_, t)| per_value(t, |v| (v + 1.0) * 0.5));
         }
         let mut tiles = reused;
         tiles.extend(outs.into_iter().map(|(name, tex)| (name, quantize(&tex))));

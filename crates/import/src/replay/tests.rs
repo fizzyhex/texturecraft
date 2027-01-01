@@ -684,6 +684,32 @@ fn a_graph_stamped_into_dabs_renders_at_the_side_of_a_tip() {
 }
 
 #[test]
+fn a_brush_paints_a_floating_point_output_into_height_as_signed_height() {
+    use texturecraft_compose::graphs::RenderEnv;
+    let text = "format 3\nsize 8\nnode 1 color r=0.2 g=0.2 b=0.2\noutput grey 1\n";
+    let mut store = texturecraft_compose::GraphStore::default();
+    store.add_text(text);
+    let painted = |float: bool| {
+        let mut graph = texturecraft_core::GraphRef::new(texturecraft_core::text_key(text), "noise");
+        graph.output = Some("grey".into());
+        graph.float_outputs = float.then(|| "grey".to_string()).into_iter().collect();
+        let mut s = of(&effect(PaintTool::Brush), StepTarget::Content).unwrap();
+        // one graph in both channels: each is read as its own channel holds it
+        s.sources = [Channel::Height, Channel::Roughness].map(|c| (c, ReplaySource::Graph(Box::new(graph.clone().into())), 1.0)).into();
+        let mut jobs = [ReplayJob { target: ReplayTarget::Content(LayerId(1)), label: "noise".into(), steps: vec![s], laid: vec![], ground: vec![] }];
+        let (baked, images) = Default::default();
+        source::render(&mut jobs, &store, &RenderEnv { baked: &baked, images: &images, size: [64; 2], signed: false });
+        [0, 1].map(|k| match &jobs[0].steps[0].sources[k] {
+            (channel, ReplaySource::Texels(t), _) => t.at_texel(channel.kind(), 3, 3, (64, 64)).unwrap().0[0],
+            other => panic!("{other:?}"),
+        })
+    };
+    let near = |a: [f32; 2], b: [f32; 2]| a.iter().zip(b).all(|(a, b)| (a - b).abs() < 1e-3);
+    assert!(near(painted(true), [0.2, 0.2]), "{:?}", painted(true));
+    assert!(near(painted(false), [-0.6, 0.2]), "{:?}", painted(false));
+}
+
+#[test]
 fn a_stamped_graph_renders_once_for_every_stamp_of_its_cycle() {
     use texturecraft_compose::graphs::RenderEnv;
     use texturecraft_core::strokes::{StampCycle, StrokeGraph};
