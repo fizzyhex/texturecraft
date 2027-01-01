@@ -15,12 +15,12 @@ texturecraft-core = { path = "crates/core" }
 texturecraft-texel = { path = "crates/texel" }
 texturecraft-geom = { path = "crates/geom" }
 # Temporary fork pin for the SPP draft. Switch to the merged craft-libs revision before merging.
-texturecraft-import-reader = { package = "craft-spp-reader", git = "https://github.com/fizzyhex/craft-libs", rev = "bd4a8375a83ec9d9c2edef838bd307e2900ea96c" }
+texturecraft-import-reader = { package = "craft-spp-reader", git = "https://github.com/fizzyhex/craft-libs", rev = "cb2b3db6233412b2dd800301ae1a4ac21c48fadd" }
 texturecraft-import = { path = "crates/import" }
 texturecraft-import-verify = { path = "crates/import-verify" }
 texturecraft-result-cache = { path = "crates/result-cache" }
-texturecraft-graph = { package = "craft-material-graph", git = "https://github.com/fizzyhex/craft-libs", rev = "bd4a8375a83ec9d9c2edef838bd307e2900ea96c" }
-craft-material-graph-wgpu = { git = "https://github.com/fizzyhex/craft-libs", rev = "bd4a8375a83ec9d9c2edef838bd307e2900ea96c" }
+texturecraft-graph = { package = "craft-material-graph", git = "https://github.com/fizzyhex/craft-libs", rev = "cb2b3db6233412b2dd800301ae1a4ac21c48fadd" }
+craft-material-graph-wgpu = { git = "https://github.com/fizzyhex/craft-libs", rev = "cb2b3db6233412b2dd800301ae1a4ac21c48fadd" }
 texturecraft-bake = { path = "crates/bake" }
 texturecraft-paint = { path = "crates/paint" }
 texturecraft-formats = { path = "crates/formats" }
