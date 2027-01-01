@@ -1091,6 +1091,8 @@ impl GpuLink {
         #[cfg(not(target_arch = "wasm32"))]
         let mut padding_building = texturecraft_engine::session::DisplayPadding::any_building();
         for (ts, state) in self.compositors.iter_mut().enumerate() {
+            #[cfg(not(target_arch = "wasm32"))]
+            state.release_spent_fields();
             let release = state.stroke.is_some() && !session.stroke_active();
 
             // Padding across seams waits for the dense map on a worker while the display pads from island edges

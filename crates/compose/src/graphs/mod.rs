@@ -16,6 +16,7 @@
 
 pub mod budget;
 mod cook_use;
+mod held_cook;
 pub mod kept;
 pub mod once;
 mod outputs;
@@ -44,6 +45,7 @@ use texturecraft_texel::{TILE, TileImage, from_u16, linear_to_srgb, srgb_to_line
 use crate::minify::{GraphReads, pixel_pair};
 use crate::store::{BakedMaps, ImageRes, ImageStore, Texels};
 use cook_use::CookUse;
+pub(crate) use held_cook::HeldCook;
 pub use kept::KeptCooks;
 use once::Slots;
 

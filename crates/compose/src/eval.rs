@@ -2012,6 +2012,8 @@ fn field(
                 Arc::new(field)
             }
             Some(kept) => kept,
+            // nothing reads what is left of a preparation that was stopped
+            None if cache.is_some_and(|cache| cache.lock().unwrap_or_else(PoisonError::into_inner).abandoned(inp)) => return None,
             None => {
                 let start = previous.as_ref().map(|(index, field)| (*index, field.as_ref()));
                 let mut filtered = filter_region(inp, channels, below, (id, place), job, effects, filter, own_wrap, region, start)?;
@@ -2030,7 +2032,9 @@ fn field(
                 if let (Some((roots, tree)), Some(cache)) = (&read, cache)
                     && filtered.shared
                 {
-                    cache.lock().unwrap_or_else(PoisonError::into_inner).put(inp, (cache_slot, stage), roots, tree, &filtered);
+                    let effect = effects.iter().filter(|effect| effect.visible).nth(filter.0).filter(|_| matches!(filter.2, Op::Graph));
+                    let graph = effect.map(|effect| GraphUse { set: inp.ts, id: effect.id, channel });
+                    cache.lock().unwrap_or_else(PoisonError::into_inner).put(inp, (cache_slot, stage), (roots, tree), graph.as_ref(), &filtered);
                 }
                 filtered
             }
@@ -3702,10 +3706,16 @@ fn unpremultiply(data: &mut [f32], comps: usize) {
 /// one, over `tiles` plus the filter's reach. Walks bottom → top so each field sees the fields
 /// (and anchors) below it. Cheap when no layer has a blur or sharpen.
 pub fn neighbourhood_fields(inputs: &Inputs, channels: &[Channel], tiles: &[(u32, u32)]) -> Fields {
+    neighbourhood_fields_in(inputs, channels, tiles, None)
+}
+
+/// [`neighbourhood_fields`], those that cover the whole set taken from `cache` or kept in it.
+fn neighbourhood_fields_in(inputs: &Inputs, channels: &[Channel], tiles: &[(u32, u32)], cache: Option<&mut SetFieldCache>) -> Fields {
     let projectors = ProjectorDepthCache::default();
     let mut inputs = EvaluationInputs::new(inputs, &projectors);
     prepare_generators(&mut inputs, None);
-    evaluation_fields(&inputs, &evaluation_channels(&inputs, channels.to_vec()), tiles)
+    let stack = inputs.project.texture_set(inputs.ts).map(|s| s.stack.as_slice()).unwrap_or_default();
+    fields_of(&inputs, &evaluation_channels(&inputs, channels.to_vec()), (stack, ContentsOffset::NONE), tiles, cache)
 }
 
 fn evaluation_fields(inp: &EvaluationInputs, channels: &[Channel], tiles: &[(u32, u32)]) -> Fields {
@@ -3906,6 +3916,22 @@ fn prepare_graphs(inp: &EvaluationInputs, channels: &[Channel], layers: &[LayerI
 
 /// Prepare the independent graph sources for a texture set before planning its viewport composite.
 pub fn prepare_texture_set_graphs(inp: &Inputs) {
+    prepare_set_graphs(inp, None);
+}
+
+/// [`prepare_texture_set_graphs`] with the fields `cache` ([`SetFieldCache::for_preparation`]) kept of the preparations
+/// before. When the store's renders are told to stop, it leaves early and the cache keeps the fields it did not reach.
+pub(crate) fn prepare_texture_set_graphs_in(inp: &Inputs, cache: &mut SetFieldCache) {
+    cache.begin(None);
+    prepare_set_graphs(inp, Some(cache));
+    if cache.abandoned(inp) {
+        cache.end_stopped();
+    } else {
+        cache.end(inp);
+    }
+}
+
+fn prepare_set_graphs(inp: &Inputs, cache: Option<&mut SetFieldCache>) {
     let Ok(set) = inp.project.texture_set(inp.ts) else { return };
     let channels = set.channel_list();
     let projectors = ProjectorDepthCache::default();
@@ -3921,7 +3947,7 @@ pub fn prepare_texture_set_graphs(inp: &Inputs) {
         .any(GraphRef::reads_stack);
     if reads_stack {
         let tiles = all_tiles(inp.gbuf.width, inp.gbuf.height);
-        neighbourhood_fields(inp, &channels, &tiles);
+        neighbourhood_fields_in(inp, &channels, &tiles, cache);
     } else {
         prepare_graphs(&evaluation, &channels, &order);
     }
@@ -8717,6 +8743,211 @@ mod tests {
         f.project.layer_mut(id).unwrap().content_effects.clear();
         assert_eq!(run_cached(&f, &graphs, &mut cache), run_with(&f, &graphs));
         assert!(cache.fields.is_empty(), "nothing kept for a filter that is gone");
+    }
+
+    /// A set with two graphs filtering the stack, one above the other, and paint below, between and above them.
+    struct Prepared {
+        f: Fixture,
+        mesh: Arc<Mesh>,
+        gbuf: Arc<UvGBuffer>,
+        /// The document's graphs, which finished preparations are taken over into.
+        live: GraphStore,
+        kept: crate::PreparedFields,
+        /// Paint layers, bottom to top.
+        paint: [LayerId; 3],
+        filters: [LayerId; 2],
+    }
+
+    /// A preparation's store beside the fields taken from the cache during it.
+    struct Pass {
+        store: GraphStore,
+        reused: u64,
+    }
+
+    impl Prepared {
+        fn new() -> Prepared {
+            let mut live = GraphStore::default();
+            let blur = live.add_text("format 3\nsize 64\nnode 1 input idx=0\nnode 2 box_blur in=@1 intensity=8\noutput out 2\n");
+            let mut f = fixture();
+            f.project.rules.blend = BlendRules::Measured;
+            let paint = |f: &mut Fixture, at: u32, color: [f32; 3]| {
+                let id = f.project.alloc_id();
+                let id = f.project.insert_layer(0, Layer::new(id, "Paint", LayerKind::Paint, &[Channel::BaseColor]), None, false).unwrap();
+                dab(f, id, at, color);
+                id
+            };
+            let graph = || {
+                let mut filter = GraphRef::new(blur.clone(), "blur");
+                filter.inputs.insert(0, GraphInput::Stack { channel: None });
+                EffectKind::Graph { graph: filter, projection: Projection::default() }
+            };
+            let low = paint(&mut f, 4, [1.0, 0.0, 0.0]);
+            let first = filter_layer(&mut f, BlendMode::Passthrough, graph());
+            let middle = paint(&mut f, 20, [0.0, 1.0, 0.0]);
+            let second = filter_layer(&mut f, BlendMode::Passthrough, graph());
+            let top = paint(&mut f, 36, [0.0, 0.0, 1.0]);
+            let (mesh, gbuf) = (Arc::new(f.mesh.clone()), Arc::new(f.gbuf.clone()));
+            Prepared { f, mesh, gbuf, live, kept: crate::PreparedFields::default(), paint: [low, middle, top], filters: [first, second] }
+        }
+
+        fn inputs<'a>(&'a self, images: &'a ImageStore, graphs: &'a GraphStore) -> Inputs<'a> {
+            Inputs { mesh: &self.mesh, gbuf: &self.gbuf, graphs, ..inputs(&self.f, images, None) }
+        }
+
+        fn prepare_in(&mut self, store: GraphStore) -> Pass {
+            let (images, before) = (ImageStore::default(), self.kept.fields().reused());
+            let mut kept = std::mem::take(&mut self.kept);
+            kept.prepare(&self.inputs(&images, &store), &self.mesh, &self.gbuf);
+            self.kept = kept;
+            Pass { store, reused: self.kept.fields().reused() - before }
+        }
+
+        fn prepare(&mut self) -> Pass {
+            self.prepare_in(self.live.for_resize(Default::default(), 0))
+        }
+
+        /// The pass gives the planner what one without the kept fields gives: every use's cook, in memory, and its pixels.
+        fn assert_as_uncached(&self, pass: &Pass, what: &str) {
+            let images = ImageStore::default();
+            let fresh = GraphStore { texts: self.live.texts.clone(), ..GraphStore::default() };
+            prepare_texture_set_graphs(&self.inputs(&images, &fresh));
+            assert_eq!(pass.store.uses(), fresh.uses(), "{what}: the uses read the same cooks");
+            assert_eq!(fresh.uses().len(), 2, "{what}: both filters are used");
+            for key in fresh.uses().values() {
+                let held = pass.store.resident_cook(key).unwrap_or_else(|| panic!("{what}: a cook is not in memory"));
+                assert_eq!(held.outputs, fresh.resident_cook(key).unwrap().outputs, "{what}");
+            }
+            assert!(pass.store.problems().is_empty(), "{what}");
+            let composite = |graphs: &GraphStore| {
+                let mut out = Composite::new(&self.f.project.texture_sets[0].channel_list(), 64);
+                composite_tiles(&self.inputs(&images, graphs), &mut out, &all_tiles(64, 64));
+                out
+            };
+            assert_eq!(composite(&pass.store), composite(&fresh), "{what}");
+        }
+    }
+
+    fn dab(f: &mut Fixture, layer: LayerId, at: u32, [r, g, b]: [f32; 3]) {
+        let image = f.pixels.layers.entry((layer, Channel::BaseColor)).or_insert_with(|| TileImage::new(64, 64, 4));
+        for (y, x) in (at..at + 12).flat_map(|y| (at..at + 12).map(move |x| (y, x))) {
+            image.set(x, y, &[to_u16(r), to_u16(g), to_u16(b), to_u16(1.0)]);
+        }
+    }
+
+    #[test]
+    fn a_preparation_cooks_only_the_graphs_that_read_what_changed() {
+        let mut p = Prepared::new();
+        let [low, middle, top] = p.paint;
+        let first = p.prepare();
+        assert_eq!((first.reused, first.store.renders(), p.kept.fields().len()), (0, 2, 2));
+        p.assert_as_uncached(&first, "first");
+        p.live.accept_resize(&first.store, 0);
+
+        for (layer, at, reused, what) in [(top, 30, 2, "above both"), (middle, 30, 1, "between them"), (low, 48, 0, "below both")] {
+            dab(&mut p.f, layer, at, [0.5, 0.25, 1.0]);
+            let pass = p.prepare();
+            assert_eq!((pass.reused, pass.store.renders()), (reused, 2 - reused as usize), "{what}");
+            p.assert_as_uncached(&pass, what);
+            p.live.accept_resize(&pass.store, 0);
+        }
+
+        p.f.project.layer_mut(p.filters[1]).unwrap().visible = false;
+        let pass = p.prepare();
+        assert_eq!((pass.reused, p.kept.fields().len()), (1, 1), "the field of a hidden filter goes");
+    }
+
+    #[test]
+    fn a_kept_field_brings_back_its_own_cook() {
+        let mut p = Prepared::new();
+        let first = p.prepare();
+        p.live.accept_resize(&first.store, 0);
+        let uses = p.live.uses();
+
+        // The document let go of the cooks, and its uses read something else since
+        uses.values().for_each(|key| p.live.forget(key));
+        p.live.set_uses(uses.keys().map(|use_| (use_.clone(), "another".to_owned())).collect());
+        let pass = p.prepare();
+        assert_eq!((pass.reused, pass.store.renders()), (2, 0));
+        p.assert_as_uncached(&pass, "reused");
+
+        p.live.accept_resize(&pass.store, 0);
+        assert_eq!(p.live.uses(), uses);
+        assert!(uses.values().all(|key| p.live.resident_cook(key).is_some()), "the document holds them again");
+
+        // ... and the cooks count in the cache's bytes
+        let held: usize = uses.values().map(|key| p.live.resident_cook(key).unwrap().resident_bytes()).sum();
+        assert!(held > 0 && p.kept.fields().bytes() > held);
+    }
+
+    #[test]
+    fn a_stopped_preparation_keeps_what_it_did_not_reach_and_what_it_finished() {
+        let mut p = Prepared::new();
+        p.prepare();
+
+        // stopped before it looked anything up
+        p.kept.fields_mut().begin(None);
+        p.kept.fields_mut().end_stopped();
+        assert_eq!(p.kept.fields().len(), 2);
+        dab(&mut p.f, p.paint[2], 30, [0.5; 3]);
+        let pass = p.prepare();
+        assert_eq!(pass.reused, 2, "each entry is checked against its own key");
+
+        // stopped by a newer stroke while the second filter reads its stack: the first one's field is done
+        dab(&mut p.f, p.paint[0], 30, [0.5; 3]);
+        let cancel = graphs::Cancel::new();
+        let store = p.live.for_resize(cancel.clone(), 0);
+        let ready = std::sync::atomic::AtomicUsize::new(0);
+        let stop = move |line: String| {
+            if line.starts_with("Stack inputs ready") && ready.fetch_add(1, std::sync::atomic::Ordering::Relaxed) == 1 {
+                cancel.cancel();
+            }
+        };
+        store.trace_cooks(Some(graphs::CookTrace { line: Arc::new(stop), cpu_report: None }));
+        let stopped = p.prepare_in(store);
+        assert_eq!((stopped.reused, stopped.store.renders()), (0, 1));
+        assert_eq!(p.kept.fields().len(), 1, "neither the stale field nor one of the cancelled cook is kept");
+
+        // its store is thrown away: the next pass takes the cook from the cache
+        let pass = p.prepare();
+        assert_eq!((pass.reused, pass.store.renders()), (1, 1));
+        p.assert_as_uncached(&pass, "after a stopped one");
+    }
+
+    #[test]
+    fn kept_fields_go_with_the_mesh_the_bakes_and_the_memory_they_may_take() {
+        let mut p = Prepared::new();
+        p.prepare();
+        assert_eq!(p.prepare().reused, 2);
+
+        p.mesh = Arc::new(p.f.mesh.clone());
+        assert!(p.kept.is_spent(), "its mesh is gone");
+        assert_eq!(p.prepare().reused, 0, "another mesh");
+        p.gbuf = Arc::new(p.f.gbuf.clone());
+        assert_eq!(p.prepare().reused, 0, "other surfaces");
+        p.f.baked.resolution = 64;
+        p.f.baked.maps.insert(BakedMap::Curvature, Arc::new(vec![0.5; 64 * 64].into()));
+        assert_eq!(p.prepare().reused, 0, "another bake");
+        assert_eq!(p.prepare().reused, 2);
+        assert!(!p.kept.is_spent());
+
+        p.kept.fields_mut().budget = 0;
+        let pass = p.prepare();
+        assert!(p.kept.fields().is_empty(), "nothing is kept beyond the budget");
+        p.assert_as_uncached(&pass, "over the budget");
+
+        // the ledger of every cache asks for the memory
+        let ledger = crate::cache_budget::CacheLedger::new(Box::new(|| crate::cache_budget::Memory { total: 0, available: 0 }));
+        let fields = p.kept.fields_mut();
+        fields.budget = crate::FIELD_BUDGET;
+        fields.count_in(ledger.clone());
+        p.prepare();
+        assert_eq!(ledger.held_bytes(), p.kept.fields().bytes());
+        ledger.set_cap_bytes(Some(1));
+        ledger.trim();
+        assert!(p.kept.is_spent());
+        let pass = p.prepare();
+        assert_eq!(pass.reused, 0);
+        p.assert_as_uncached(&pass, "evicted");
     }
 
     #[test]

@@ -1,3 +1,5 @@
+#[cfg(not(target_arch = "wasm32"))]
+use std::sync::Mutex;
 use std::sync::Weak;
 
 #[cfg(not(target_arch = "wasm32"))]
@@ -28,6 +30,10 @@ mod lower_boundary;
 #[cfg(not(target_arch = "wasm32"))]
 pub(super) use lower_boundary::LowerBoundary;
 
+/// What the preparations of a set's graph inputs keep for the next one, locked while a worker prepares.
+#[cfg(not(target_arch = "wasm32"))]
+type KeptFields = Arc<Mutex<texturecraft_engine::compose::PreparedFields>>;
+
 /// The graph inputs of an imported texture set, prepared on a worker before the GPU program can read them.
 #[cfg(not(target_arch = "wasm32"))]
 pub(super) struct GraphPreparation {
@@ -38,7 +44,7 @@ pub(super) struct GraphPreparation {
 
 #[cfg(not(target_arch = "wasm32"))]
 impl GraphPreparation {
-    fn start(session: &Session, ts: usize, key: CompositeKey) -> Result<Self, &'static str> {
+    fn start(session: &Session, ts: usize, key: CompositeKey, kept: &KeptFields) -> Result<Self, &'static str> {
         use texturecraft_engine::compose::{Inputs, graphs::Cancel};
 
         let cancel = Cancel::new();
@@ -50,6 +56,7 @@ impl GraphPreparation {
         let baked = session.doc.baked.get(&ts).cloned().unwrap_or_default();
         let images = session.images.clone();
         let warm_saved_uses = !session.modified;
+        let kept = Arc::clone(kept);
         let worker = std::thread::Builder::new()
             .name("viewport graph preparation".to_owned())
             .spawn(move || {
@@ -71,7 +78,14 @@ impl GraphPreparation {
                         graphs.warm_saved_uses(ts);
                     }
                     if !warm_saved_uses || CompositeProgram::try_compile_saved_inputs(&inputs, None).is_err() {
-                        texturecraft_engine::compose::eval::prepare_texture_set_graphs(&inputs);
+                        let mut kept = kept.lock().unwrap_or_else(|poisoned| {
+                            // the preparation that panicked may have left them half changed
+                            kept.clear_poison();
+                            let mut kept = poisoned.into_inner();
+                            *kept = Default::default();
+                            kept
+                        });
+                        kept.prepare(&inputs, &mesh, &gbuf);
                     }
                 }
                 graphs
@@ -112,6 +126,8 @@ pub(super) struct SetCompositor {
     pub(super) graph_key: Option<CompositeKey>,
     #[cfg(not(target_arch = "wasm32"))]
     pub(super) graph_job: Option<GraphPreparation>,
+    #[cfg(not(target_arch = "wasm32"))]
+    graph_fields: KeptFields,
     /// The padding texels past UV seams the current program continues, None while it pads from island edges
     seam_crossings: Option<Weak<Vec<(u32, u32)>>>,
     /// The current program pads nothing because the set's padding map failed to build
@@ -163,12 +179,13 @@ impl SetCompositor {
         let below = self.gpu_below.take();
         let graph_key = self.graph_key.take();
         #[cfg(not(target_arch = "wasm32"))]
-        let graph_job = self.graph_job.take();
+        let (graph_job, graph_fields) = (self.graph_job.take(), std::mem::take(&mut self.graph_fields));
         *self = Self::default();
         self.graph_key = graph_key;
         #[cfg(not(target_arch = "wasm32"))]
         {
             self.graph_job = graph_job;
+            self.graph_fields = graph_fields;
         }
         #[cfg(not(target_arch = "wasm32"))]
         {
@@ -202,6 +219,19 @@ impl SetCompositor {
         {
             false
         }
+    }
+
+    /// Give back what the graph preparations kept when the caches have to shrink or its mesh is gone.
+    #[cfg(not(target_arch = "wasm32"))]
+    pub(super) fn release_spent_fields(&mut self) {
+        // (a worker preparing with them looks itself)
+        if !self.graph_fields.try_lock().is_ok_and(|kept| kept.is_spent()) {
+            return;
+        }
+        let spent = std::mem::take(&mut self.graph_fields);
+
+        // Freeing gigabytes would stall the frame
+        let _ = std::thread::Builder::new().name("texturecraft-free".into()).spawn(move || drop(spent));
     }
 
     #[cfg(not(target_arch = "wasm32"))]
@@ -582,7 +612,7 @@ impl SetCompositor {
         let mut program = match program {
             #[cfg(not(target_arch = "wasm32"))]
             Err(GRAPH_OUTPUT_PENDING) if self.graph_key != Some(graph_key) => {
-                self.graph_job = Some(GraphPreparation::start(session, ts, graph_key)?);
+                self.graph_job = Some(GraphPreparation::start(session, ts, graph_key, &self.graph_fields)?);
                 return Ok(None);
             }
             Ok(program) => {
@@ -815,6 +845,60 @@ mod tests {
         link.plan_gpu_composites(&mut session, 0, false, false, &mut crate::gpu::SceneSync::default(), 0.0);
 
         assert!(session.caches[0].upload.contains(&(0, 0)), "the CPU replaces the rows the redraw had not drawn yet");
+    }
+
+    #[test]
+    fn an_edit_above_a_graph_prepares_it_from_the_fields_kept() {
+        use texturecraft_engine::core::{Effect, EffectKind, GraphInput, GraphRef, Projection};
+
+        fn prepared(compositor: &mut SetCompositor, session: &Session) -> (u64, usize) {
+            let mut jobs = 0;
+            for _ in 0..6000 {
+                let waiting = compositor.graph_pending();
+                let program = compositor.plan(session, 0, 0, CompositeAvailability::default(), None, 0).unwrap();
+                jobs += usize::from(!waiting && compositor.graph_pending());
+                if program.is_some() {
+                    return (compositor.graph_fields.lock().unwrap().fields().reused(), jobs);
+                }
+                std::thread::sleep(std::time::Duration::from_millis(5));
+            }
+            panic!("the graph inputs were never prepared");
+        }
+
+        let fade = |session: &mut Session, layer: LayerId, opacity: f32| {
+            execute(session, "layer.blend", &json!({"layer":layer.0,"channel":"all","opacity":opacity})).unwrap();
+        };
+        let mut session = Session::new_project("Graph over a stack", primitives::plane(1.0, 1), "builtin:plane", None, 128).unwrap();
+        execute(&mut session, "layer.add.fill", &json!({"color":[0.3,0.2,0.7]})).unwrap();
+        let filtered = session.selected_layer().unwrap();
+        let blur = session.doc.graphs.add_text("format 3\nsize 64\nnode 1 input idx=0\nnode 2 box_blur in=@1 intensity=8\noutput out 2\n");
+        let mut graph = GraphRef::new(blur, "blur");
+        graph.inputs.insert(0, GraphInput::Stack { channel: None });
+        let id = session.doc.project.alloc_id();
+        let effect = Effect::new(id, EffectKind::Graph { graph, projection: Projection::default() });
+        session.doc.project.layer_mut(filtered).unwrap().content_effects.push(effect);
+        execute(&mut session, "layer.add.fill", &json!({"color":[0.1,0.1,0.1]})).unwrap();
+        let above = session.selected_layer().unwrap();
+
+        // (an opaque fill would be drawn without what lies below it)
+        fade(&mut session, above, 0.75);
+
+        let mut compositor = SetCompositor::default();
+        assert_eq!(prepared(&mut compositor, &session), (0, 1));
+        let held = compositor.graph_fields.lock().unwrap().fields().len();
+        assert!(held > 0);
+
+        fade(&mut session, above, 0.5);
+        assert_eq!(prepared(&mut compositor, &session), (held as u64, 1), "every field is taken from the preparation before");
+
+        compositor.reset_display();
+        compositor.release_spent_fields();
+        fade(&mut session, above, 0.25);
+        assert_eq!(prepared(&mut compositor, &session).0, 2 * held as u64, "a display sent again keeps them");
+
+        fade(&mut session, filtered, 0.5);
+        prepared(&mut compositor, &session);
+        assert!(compositor.graph_fields.lock().unwrap().fields().len() == held);
     }
 
     #[test]

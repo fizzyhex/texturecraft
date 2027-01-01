@@ -29,6 +29,7 @@ use crate::below::{StackKey, effect_ids};
 use crate::cache_budget::{CacheLedger, Evict, LedgerShare};
 use crate::eval::{Field, FieldKey, Inputs, PaintTarget};
 use crate::field_cache_key::FieldCacheKey;
+use crate::graphs::{GraphUse, HeldCook};
 use crate::sampled_map::SampledMap;
 use crate::working_field::working_block;
 
@@ -183,8 +184,18 @@ struct Entry {
     /// The layers the key covers (a live stroke on one of them changes the field).
     tree: BTreeSet<LayerId>,
     field: Arc<Field>,
+    /// The cook the field was made from, in a preparation's cache.
+    cook: Option<HeldCook>,
+    /// Bytes of the field and its cook, as counted in the cache's.
+    bytes: usize,
     /// The composite that last used it.
     used: u64,
+}
+
+impl Entry {
+    fn size(&self) -> usize {
+        self.field.bytes() + self.cook.as_ref().map_or(0, HeldCook::bytes)
+    }
 }
 
 /// See the module docs. One per texture set (inside its [`crate::BelowCache`]), or one per
@@ -206,6 +217,9 @@ pub struct SetFieldCache {
     confirmed: HashSet<Slot>,
     /// One composite only: nothing can change during it, so nothing is checked.
     single: bool,
+    /// The passes prepare the graphs' cooks for a reader of their own (the GPU planner): each field is kept with its
+    /// graph's cook, and taking it puts that cook back into the store as the one its use reads.
+    preparing: bool,
     /// Fields taken from the cache instead of computed, since it was made.
     reused: u64,
     /// The whole stack's key for this composite, when the caller built it already (see [`SetFieldCache::begin`]).
@@ -230,6 +244,7 @@ impl Default for SetFieldCache {
             current: None,
             confirmed: HashSet::new(),
             single: false,
+            preparing: false,
             reused: 0,
             stack_key: None,
         }
@@ -240,6 +255,21 @@ impl SetFieldCache {
     /// A cache for one composite call (the inputs cannot change during it).
     pub(crate) fn single() -> SetFieldCache {
         SetFieldCache { single: true, ..SetFieldCache::default() }
+    }
+
+    /// A cache for the preparations of a set's graphs (see [`crate::PreparedFields`]).
+    pub(crate) fn for_preparation() -> SetFieldCache {
+        SetFieldCache { preparing: true, ..SetFieldCache::default() }
+    }
+
+    /// Whether the pass is a preparation nothing waits for any more: its results are not read.
+    pub(crate) fn abandoned(&self, inp: &Inputs) -> bool {
+        self.preparing && inp.graphs.is_cancelled()
+    }
+
+    /// Whether the cache ledger evicted the fields, which go at the next use.
+    pub(crate) fn evicted(&self) -> bool {
+        self.ledger.evicted()
     }
 
     /// Fields held.
@@ -306,14 +336,32 @@ impl SetFieldCache {
             self.entries.retain(|slot, e| {
                 let keep = confirmed.contains(slot);
                 if !keep {
-                    freed += e.field.bytes();
+                    freed += e.bytes;
                 }
                 keep
             });
             self.bytes = self.bytes.saturating_sub(freed);
         }
+        self.settle();
+    }
+
+    /// End a composite that was stopped part way: the entries it did not reach stay, and as nothing confirmed them, the
+    /// next composite checks each entry against its own key.
+    pub(crate) fn end_stopped(&mut self) {
+        self.whole = None;
+        self.confirmed.clear();
+        self.settle();
+    }
+
+    /// Back within the budget and the ledger after a composite.
+    fn settle(&mut self) {
         self.current = None;
         self.stack_key = None;
+        // a cook grows by the mip levels its readers build
+        if self.preparing {
+            self.entries.values_mut().for_each(|e| e.bytes = e.size());
+            self.bytes = self.entries.values().map(|e| e.bytes).sum();
+        }
         self.trim();
         if !self.single {
             if self.ledger.evicted() {
@@ -331,7 +379,7 @@ impl SetFieldCache {
         if self.single || self.bytes <= self.budget {
             return;
         }
-        let mut order: Vec<(u64, usize, Slot)> = self.entries.iter().map(|(slot, e)| (e.used, e.field.bytes(), *slot)).collect();
+        let mut order: Vec<(u64, usize, Slot)> = self.entries.iter().map(|(slot, e)| (e.used, e.bytes, *slot)).collect();
         order.sort_unstable_by_key(|&(used, bytes, _)| (used, std::cmp::Reverse(bytes)));
         for (_, bytes, slot) in order {
             if self.bytes <= self.budget {
@@ -375,12 +423,15 @@ impl SetFieldCache {
         let entry = self.entries.get_mut(&slot)?;
         if !unchanged && (entry.tree != *tree || Key::of(inp, roots.to_vec(), tree) != entry.key || entry.key.is_none()) {
             if let Some(stale) = self.entries.remove(&slot) {
-                self.bytes = self.bytes.saturating_sub(stale.field.bytes());
+                self.bytes = self.bytes.saturating_sub(stale.bytes);
             }
             return None;
         }
         entry.used = pass;
         let field = entry.field.clone();
+        if let Some(cook) = &entry.cook {
+            inp.graphs.restore_use(cook);
+        }
         self.reused += 1;
         if !unchanged {
             self.confirmed.insert(slot);
@@ -392,14 +443,23 @@ impl SetFieldCache {
     /// when it does not fit the budget. One that still does not fit is kept until the composite ends all the same: every
     /// block reads it, and a block holds every field it reads at once anyway, so dropping it would only compute it again
     /// for each block (32 times over at 8192 × 4096). [`SetFieldCache::end`] then brings the cache back to the budget.
-    pub(crate) fn put(&mut self, inp: &Inputs, slot: Slot, roots: &[LayerId], tree: &BTreeSet<LayerId>, field: &Arc<Field>) {
-        if previewed(inp, tree) {
+    /// `graph`: the use whose cook the field was made from, if a graph's.
+    pub(crate) fn put(&mut self, inp: &Inputs, slot: Slot, (roots, tree): (&[LayerId], &BTreeSet<LayerId>), graph: Option<&GraphUse>, field: &Arc<Field>) {
+        // once the renders were told to stop, a field may miss a graph's pixels without saying so
+        if previewed(inp, tree) || self.abandoned(inp) {
             return;
         }
+        let cook = match graph.filter(|_| self.preparing) {
+            Some(use_) => {
+                let Some(held) = inp.graphs.hold_use(use_) else { return };
+                Some(held)
+            }
+            None => None,
+        };
         let unchanged = self.unchanged(inp);
-        let size = field.bytes();
+        let size = field.bytes() + cook.as_ref().map_or(0, HeldCook::bytes);
         if let Some(old) = self.entries.remove(&slot) {
-            self.bytes = self.bytes.saturating_sub(old.field.bytes());
+            self.bytes = self.bytes.saturating_sub(old.bytes);
         }
         if self.bytes + size > self.budget {
             let pass = self.pass;
@@ -407,7 +467,7 @@ impl SetFieldCache {
             self.entries.retain(|_, e| {
                 let keep = e.used + 1 >= pass;
                 if !keep {
-                    freed += e.field.bytes();
+                    freed += e.bytes;
                 }
                 keep
             });
@@ -420,7 +480,7 @@ impl SetFieldCache {
             let Some(key) = Key::of(inp, roots.to_vec(), tree) else { return };
             Some(key)
         };
-        self.entries.insert(slot, Entry { key, tree: tree.clone(), field: field.clone(), used: self.pass });
+        self.entries.insert(slot, Entry { key, tree: tree.clone(), field: field.clone(), cook, bytes: size, used: self.pass });
         self.bytes += size;
         if !unchanged {
             self.confirmed.insert(slot);
