@@ -5599,6 +5599,17 @@ impl<'a, 'b> Texel<'a, 'b> {
         if needs_gray { [lum(value); 3] } else { value }
     }
 
+    /// What a mask reads of anchor point `anchor` under the measured rules, as gray: `channel` by its coverage, so black
+    /// where nothing was laid below the anchor. The recorded value is over the channel default: the default's share is
+    /// taken back out.
+    fn anchor_over_black(&self, anchor: LayerId, channel: Channel) -> [f32; 3] {
+        let recorded = self.anchors.iter().rev().find(|(id, ..)| *id == anchor);
+        let coverage = recorded.and_then(|(_, values, _)| values.cov.get(channel.index()).copied()).unwrap_or(0.0);
+        let value = self.anchor_value(anchor, channel, ChannelKind::Scalar);
+        let empty = lum(channel.default_value());
+        value.map(|v| v - empty * (1.0 - coverage))
+    }
+
     /// The generator's ramp at this texel, before its global blur, balance, contrast and invert (on the section controls, before those too).
     fn generator_ramp(&mut self, generator: &Generator, maps: &GeneratorMaps) -> f32 {
         if let Some(wear) = wear_parameters(generator) {
@@ -6041,7 +6052,10 @@ impl<'a, 'b> Texel<'a, 'b> {
                             return ([0.0; 3], 0.0);
                         }
 
-                        let fill = texel.source(source, projection, *sampling, ChannelKind::Scalar, cooked);
+                        let fill = match source {
+                            Source::Anchor { anchor, channel, .. } if rules.is_measured() => texel.anchor_over_black(*anchor, *channel),
+                            _ => texel.source(source, projection, *sampling, ChannelKind::Scalar, cooked),
+                        };
                         let cover = if effect.covers_all { 1.0 } else { texel.cover(std::iter::once(source), projection, *sampling, effect.depth.as_deref()) };
                         (fill, cover * texel.source_alpha(Some(source), cooked, projection))
                     };
@@ -10146,6 +10160,32 @@ soft {soft:?}"
         rule_fill(&mut f, &[(Channel::Roughness, 0.4, BlendMode::Multiply, 1.0)], None);
         let [native, measured] = both_rules(&mut f);
         assert!(near(native.0, 0.24) && near(measured.0, 0.24), "{native:?} {measured:?}");
+    }
+
+    #[test]
+    fn measured_rules_read_an_anchor_in_a_mask_by_its_coverage() {
+        // a white fill masked by the base colour of an anchor, over a layer laying `value` at `opacity` below it
+        let masked = |rules: CompositeRules, value: f32, opacity: f32| {
+            let mut f = fixture();
+            f.project.rules = rules;
+            let donor = rule_fill(&mut f, &[(Channel::BaseColor, value, BlendMode::Normal, opacity)], None);
+            let anchor = content_fx(&mut f, donor, EffectKind::Anchor);
+            let reader = rule_fill(&mut f, &[(Channel::Roughness, 1.0, BlendMode::Normal, 1.0)], None);
+            let source = Source::Anchor { anchor, channel: Channel::BaseColor, ramp: Vec::new() };
+            let fill = EffectKind::Fill { source, projection: Projection::default(), sampling: Sampling::default() };
+            let mut mask = Mask::new(MaskBackground::Black);
+            mask.effects.push(Effect::new(f.project.alloc_id(), fill));
+            f.project.layer_mut(reader).unwrap().mask = Some(mask);
+            mask_at(&inputs(&f, &ImageStore::default(), None), reader, &[(10, 10)]).unwrap()[0]
+        };
+        let measured = || CompositeRules::measured(HeightNormal::Backward);
+        for (value, opacity, expected) in [(0.8, 1.0, 0.8), (0.8, 0.5, 0.4), (0.8, 0.0, 0.0), (0.0, 0.25, 0.0)] {
+            let got = masked(measured(), value, opacity);
+            assert!(near(got, expected), "{value} at {opacity}: {got}, expected {expected}");
+        }
+        let default = Channel::BaseColor.default_value()[0];
+        let native = masked(CompositeRules::default(), 0.8, 0.0);
+        assert!(near(native, default), "TextureCraft's own: the channel default: {native}");
     }
 
     #[test]
