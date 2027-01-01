@@ -524,14 +524,17 @@ impl<'a, 'i> MaskBuilder<'a, 'i> {
         }
     }
 
-    /// A bitmap mask fill: the image as a resource; a mesh map slot left empty reads black (measured once).
+    /// A bitmap mask fill: the image as a resource; a mesh map slot left empty reads black, or white in a set
+    /// that lists no slot at all, as a graph's inputs read it there (each measured once).
     fn bitmap(&mut self, fill: &FillEffect, b: &BitmapSource, counts: bool, on: bool, mapped: projection::MappedProjection) {
         let url = match mesh_map_alias(&b.url, self.input.mesh_maps) {
             MeshMapAlias::Unassigned(name) => {
-                self.note(counts, &Status::approximated(format!("mask bitmap of the empty mesh map slot \"{name}\" read as black")));
+                let unlisted = self.input.mesh_maps.iter().all(|m| m.usage.is_none());
+                let (value, colour) = if unlisted { (1.0, "white") } else { (0.0, "black") };
+                self.note(counts, &Status::approximated(format!("mask bitmap of the empty mesh map slot \"{name}\" read as {colour}")));
                 self.push(
                     Some(&fill.header),
-                    EffectKind::Fill { source: Source::Uniform([0.0; 3]), projection: mapped.projection, sampling: projection::sampling(fill) },
+                    EffectKind::Fill { source: Source::Uniform([value; 3]), projection: mapped.projection, sampling: projection::sampling(fill) },
                     on,
                 );
                 return;

@@ -119,6 +119,10 @@ fn set(layers: Vec<ProjectLayer>) -> ProjectTextureSet {
 }
 
 fn build(layers: Vec<ProjectLayer>) -> ImportedStack {
+    build_with_maps(layers, &[])
+}
+
+fn build_with_maps(layers: Vec<ProjectLayer>, mesh_maps: &[texturecraft_import_reader::model::MeshMapRef]) -> ImportedStack {
     let channels = channels();
     let images = ProjectImages::none();
     let options = ImportOptions::default();
@@ -127,7 +131,7 @@ fn build(layers: Vec<ProjectLayer>) -> ImportedStack {
         format_version: 81,
         channels: &channels,
         images: &images,
-        mesh_maps: &[],
+        mesh_maps,
         parts: &parts,
         options: &options,
         replay: false,
@@ -394,6 +398,24 @@ fn levels_of_a_mask_reference_become_a_levels_effect_where_the_fill_replaces_the
     let blended = read(&raised, vec![ChannelBlending { channels: ChannelMask(0), mode: ProjectBlendMode::from_raw(MULTIPLY), opacity: 1.0 }]);
     assert_eq!(effects(&blended).len(), 1);
     assert!(!blended.verdict.all_exact());
+}
+
+#[test]
+fn a_mask_of_an_empty_mesh_map_slot_is_white_only_where_the_set_lists_no_slot() {
+    use texturecraft_import_reader::model::{BitmapSource, MeshMapRef};
+    let slot = "resourcealias:AmbientOcclusion";
+    let mask_value = |maps: &[MeshMapRef]| {
+        let occlusion = ProjectSource::Bitmap(BitmapSource { uid: None, channels: ChannelMask(1), url: slot.into() });
+        let mut l = layer(1, "Worn", ProjectLayerKind::Fill, vec![fill(2, ROUGH, vec![uniform(ROUGH, [1.0; 3])], vec![])]);
+        l.mask = Some(ProjectMask { enabled: true, initial: MaskInitial::Black, effects: vec![fill(3, 0, vec![occlusion], vec![])] });
+        let stack = build_with_maps(vec![l], maps);
+        let mask = by_name(&stack, "Worn").mask.clone().unwrap();
+        let [Effect { kind: EffectKind::Fill { source: Source::Uniform([value, ..]), .. }, .. }] = mask.effects.as_slice() else { panic!("{mask:?}") };
+        *value
+    };
+    assert_eq!(mask_value(&[]), 1.0);
+    assert_eq!(mask_value(&[MeshMapRef { usage: None, url: String::new() }]), 1.0, "only the normal map's own entry");
+    assert_eq!(mask_value(&[MeshMapRef { usage: Some(1), url: slot.into() }]), 0.0, "listed and left empty");
 }
 
 #[test]
