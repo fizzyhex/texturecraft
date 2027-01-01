@@ -5276,10 +5276,10 @@ impl<'a, 'b> Texel<'a, 'b> {
         }
     }
 
-    /// [`Self::uv_sides`] where an image laid with `sampling` is filtered as the measured rules read a minified one: laid 1:1,
-    /// one larger than the texture set is read once, at its own level.
+    /// [`Self::uv_sides`] where an image laid with `sampling` is filtered as the measured rules read a minified one, also laid
+    /// 1:1, where one larger than the texture set is minified.
     fn image_sides(&self, projection: &Projection, sampling: Sampling) -> Option<([Vec2; 2], MinifiedReads)> {
-        let reads = self.measured_reads().filter(|_| sampling.filtering == Filtering::BilinearHq && !laid_one_to_one(projection))?;
+        let reads = self.measured_reads().filter(|_| sampling.filtering == Filtering::BilinearHq)?;
         Some((self.uv_sides(projection)?, reads))
     }
 
@@ -13248,8 +13248,10 @@ soft {soft:?}"
         // of the image itself: white at the centre, a third white two thirds of a pixel to each side
         let nine = read(measured, "thin", 0.5, 10);
         assert!((nine - (9.0 + 7.0 / 3.0) / 16.0).abs() < 1e-2, "{nine}");
-        // laid 1:1 a texel is the mean of its own four pixels, all black or all white
-        assert!(read(measured, "wide", 0.0, 10) < 1e-3 && read(measured, "wide", 0.0, 11) > 1.0 - 1e-3);
+        // laid 1:1 too: a texel's own four pixels are all black or all white, and the outer reads reach a sixth into the next
+        let (black, white) = (read(measured, "wide", 0.0, 10), read(measured, "wide", 0.0, 11));
+        let next = 7.0 / 16.0 / 6.0;
+        assert!((black - next).abs() < 1e-2 && (white - (1.0 - next)).abs() < 1e-2, "{black} {white}");
     }
 
     #[test]

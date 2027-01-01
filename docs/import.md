@@ -113,8 +113,8 @@ layer's mode applying only where something is below (the stack carries coverage)
 composited on their own, and the exported normal derived from height with the document's filter (Sobel or backward
 differences) at the measured slope, laid onto the baked normal before the normal channel. A graph or an image a fill
 reads smaller than it is stored is averaged from nine reads a third of the texel apart, colours in linear light
-(`compose::minify`, and the same in the shaders); an image laid 1:1 over the texture set, and every one in a document
-older than format 55, is read once on the level of its texel. An image in a normal
+(`compose::minify`, and the same in the shaders); every image in a document older than format 55 is read once on the
+level of its texel. An image in a normal
 channel is read with green pointing down, as a graph's normal output is. A graph's normals turn with the rotation of a
 fill laid over the UVs (`core::rules::FillNormals`); image fills, fills mirrored along one axis and placed projections
 were not measured and keep the directions they are stored with. Such a project is composited without the

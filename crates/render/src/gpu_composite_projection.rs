@@ -45,7 +45,6 @@
 //! (`crate::gpu_composite::oracle`) per context (colour, other channel, mask), per setting value,
 //! with opacity below 1 and a non-Normal blend.
 
-use texturecraft_compose::eval::laid_one_to_one;
 use texturecraft_compose::frame_placement::warp_reach;
 use texturecraft_compose::pattern::{MIN_CYLINDER_ANGLE, cylinder_axis_index, decal_axes, projector_stretch};
 use texturecraft_core::{
@@ -271,7 +270,7 @@ pub(super) fn place_cover(projection: &Projection, sampling: Sampling, op: &mut 
     let words = side_table(projection, sampling, &mut flags)?;
     // compose Texel::image_sides
     let over_uvs = matches!(projection, Projection::Uv { .. } | Projection::UvTile);
-    if !inputs.minified.is_native() && flags & FLAG_HQ != 0 && over_uvs && !laid_one_to_one(projection) {
+    if !inputs.minified.is_native() && flags & FLAG_HQ != 0 && over_uvs {
         flags |= FLAG_MINIFIED;
     }
     let offset = inputs.pack_words(&words)?;
