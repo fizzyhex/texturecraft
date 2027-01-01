@@ -106,6 +106,7 @@ mod key {
     pub(super) const SAVE_RAM: &str = "general.saveRamPercent";
     #[cfg(not(target_arch = "wasm32"))]
     pub(super) const RENDER_RAM: &str = "general.renderRamPercent";
+    pub(super) const IMPORT_NOTICE: &str = "general.importNotice";
     pub(super) const PROJECT_OPEN_LIMIT: &str = "general.projectOpenLimit";
     pub(super) const UNDO_STEPS: &str = "general.undoHistorySteps";
     pub(super) const RECENT_PROJECTS: &str = "general.recentProjectsLimit";
@@ -490,6 +491,7 @@ fn general_groups<'a>(prefs: &'a Prefs, shown: &'a GeneralShown) -> Vec<GroupSpe
     let interface = vec![
         RowSpec::new(key::LANGUAGE, tr("Language"), RowKind::choice(language, languages)).keywords("language locale"),
         RowSpec::new(key::KEYBOARD_HELPER, tr("Show keyboard helper"), RowKind::Bool(prefs.show_keyboard_helper)),
+        RowSpec::new(key::IMPORT_NOTICE, tr("Explain a project import before it starts"), RowKind::Bool(prefs.import_notice)),
         RowSpec::new(key::WORLD_AXES, tr("Show world axes"), RowKind::Bool(prefs.show_world_axes)),
         RowSpec::new(key::BACKGROUND, tr("Background color"), RowKind::Custom).keywords("top bottom background colour eyedropper"),
         RowSpec::new(key::ONLY_SELECTED, tr("Only display the selected material when painting"), RowKind::Bool(prefs.only_selected_material_when_painting))
@@ -652,6 +654,7 @@ fn set_general(prefs: &mut Prefs, shown: &GeneralShown, key: &str, value: PrefVa
         (key::LANGUAGE, PrefValue::Choice(code)) => prefs.language = code,
         (key::KEYBOARD_HELPER, PrefValue::Bool(on)) => prefs.show_keyboard_helper = on,
         (key::WORLD_AXES, PrefValue::Bool(on)) => prefs.show_world_axes = on,
+        (key::IMPORT_NOTICE, PrefValue::Bool(on)) => prefs.import_notice = on,
         (key::ONLY_SELECTED, PrefValue::Bool(on)) => prefs.only_selected_material_when_painting = on,
         (key::COMPOSITING, PrefValue::Choice(id)) => prefs.gpu_compositing = id == COMPOSITING_GPU,
         (key::START_PREVIEW, PrefValue::Bool(on)) => prefs.material_start_preview = on,

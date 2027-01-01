@@ -18,7 +18,8 @@ use texturecraft_render::{Frame, Shade, ViewKind};
 use crate::TextureCraftApp;
 use crate::i18n::{tr, trf};
 use craft::ui::buttons::Button;
-use craft::ui::contract::{Props as _, Show as _};
+use craft::ui::choice::Checkbox;
+use craft::ui::contract::{Bind, Props as _, Show as _};
 use craft::ui::style::Variant;
 
 /// Where failed imports are reported.
@@ -27,8 +28,8 @@ pub(crate) const VIEW_PREVIEW: u64 = 3;
 
 /// The import windows' state.
 pub enum ImportUi {
-    /// Window 1: the notice, with the import it starts.
-    Notice { task: ImportTask },
+    /// Window 1: the notice, with the import it starts. `hide` is its "Don't show this again".
+    Notice { task: ImportTask, hide: bool },
     /// Window 2 while the conversion runs. `started` is app time (seconds).
     Running { file: String, path: Option<String>, progress: Arc<ImportProgress>, rx: Receiver<texturecraft_engine::Result<ImportOutput>>, started: f64 },
     /// Window 2's error view: the step that failed and the error.
@@ -46,10 +47,11 @@ struct PreviewView {
     lost: Arc<AtomicBool>,
 }
 
-/// Opens the notice for `task` (nothing runs until it is acknowledged). An import already showing keeps its window.
+/// Opens the notice for `task` (nothing runs until it is acknowledged, or the user has turned the notice off). An
+/// import already showing keeps its window.
 pub fn ask(app: &mut TextureCraftApp, task: ImportTask) {
     if app.import.is_none() {
-        app.import = Some(ImportUi::Notice { task });
+        app.import = Some(ImportUi::Notice { task, hide: false });
     }
 }
 
@@ -89,7 +91,8 @@ pub fn details(step: Step, error: &str) -> String {
 pub fn show(app: &mut TextureCraftApp, ctx: &egui::Context) {
     let Some(state) = app.import.take() else { return };
     app.import = match state {
-        ImportUi::Notice { task } => notice(app, ctx, task),
+        ImportUi::Notice { task, .. } if !app.ui.prefs.import_notice => Some(start(app, ctx, task)),
+        ImportUi::Notice { task, hide } => notice(app, ctx, task, hide),
         ImportUi::Running { .. } => running(app, ctx, state, None),
         ImportUi::Failed { file, step, error } => failed(ctx, file, step, error),
     };
@@ -145,7 +148,7 @@ const POINTS: [&str; 5] = [
     crate::i18n::n_("All of this is expected to improve in future versions."),
 ];
 
-fn notice(app: &mut TextureCraftApp, ctx: &egui::Context, task: ImportTask) -> Option<ImportUi> {
+fn notice(app: &mut TextureCraftApp, ctx: &egui::Context, task: ImportTask, mut hide: bool) -> Option<ImportUi> {
     let (mut go, mut cancel) = (false, false);
     let title = trf("Import {name}", &[("name", &task.file_name())]);
     modal(ctx, "import-notice", &title, |ui| {
@@ -162,6 +165,8 @@ fn notice(app: &mut TextureCraftApp, ctx: &egui::Context, task: ImportTask) -> O
             ui.hyperlink(ISSUES_URL);
         });
         ui.add_space(10.0);
+        Checkbox::new(Bind::bound(&mut hide)).label(tr("Don't show this again")).show(ui);
+        ui.add_space(4.0);
         ui.horizontal(|ui| {
             ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
                 go = Button::new(tr("I understand, convert")).variant(Variant::PRIMARY).show(ui).clicked();
@@ -173,8 +178,9 @@ fn notice(app: &mut TextureCraftApp, ctx: &egui::Context, task: ImportTask) -> O
         return None;
     }
     if !go {
-        return Some(ImportUi::Notice { task });
+        return Some(ImportUi::Notice { task, hide });
     }
+    app.ui.prefs.import_notice = !hide;
     Some(start(app, ctx, task))
 }
 
@@ -244,7 +250,8 @@ fn start(app: &mut TextureCraftApp, ctx: &egui::Context, task: ImportTask) -> Im
 /// a notice was showing.
 pub fn acknowledge(app: &mut TextureCraftApp, ctx: &egui::Context) -> bool {
     match app.import.take() {
-        Some(ImportUi::Notice { task }) => {
+        Some(ImportUi::Notice { task, hide }) => {
+            app.ui.prefs.import_notice = !hide;
             app.import = Some(start(app, ctx, task));
             true
         }
@@ -262,7 +269,7 @@ pub fn status(app: &TextureCraftApp, now: f64) -> serde_json::Value {
     use serde_json::json;
     match &app.import {
         None => json!({ "window": "none" }),
-        Some(ImportUi::Notice { task }) => json!({ "window": "notice", "file": task.file_name() }),
+        Some(ImportUi::Notice { task, .. }) => json!({ "window": "notice", "file": task.file_name() }),
         Some(ImportUi::Running { file, progress, started, .. }) => json!({
             "window": "running",
             "file": file,

@@ -553,7 +553,8 @@ when native memory readings are unavailable. A number sets an explicit cap in Mi
 each from 0.1 to 10) with `zoom_inverse` and `wheel_inverse`, `zoom_axis` (`"vertical"` by default
 or `"horizontal"`, for the 3D view's zoom drag and the Zoom navigation button in both views),
 `gpu_raytracing` (false keeps bake rays on the CPU), `show_world_axes` (the 3D view's X, Y and Z
-corner, default true) and `libraries`
+corner, default true), `import_notice` (default true: a project import explains itself and waits for
+a confirmation before it starts) and `libraries`
 (the folders the shelf scans for saved smart materials and masks). `live_preview_baking` enables
 the automatic Bake mode map preview when the panel's Map Preview switch is also on, and lets a
 bake or automatic rebake show each map in the 3D view as it finishes (off leaves the view alone).

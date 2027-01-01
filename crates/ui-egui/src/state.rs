@@ -330,6 +330,8 @@ pub struct Prefs {
     /// Percent of the machine's RAM graph renders running at once may take (imports, composites, exports; 1 to
     /// 100): a render waits while the others leave no room for its estimated peak.
     pub render_ram_percent: u8,
+    /// Show what to expect of a project import before it starts ("Don't show this again" on that notice turns it off).
+    pub import_notice: bool,
 }
 
 /// The orbit speed the built-in navigation runs at.
@@ -374,6 +376,7 @@ impl Default for Prefs {
             live_preview_baking: true,
             local_cache_directory: String::new(),
             render_ram_percent: texturecraft_engine::compose::graphs::budget::DEFAULT_PERCENT,
+            import_notice: true,
         }
     }
 }

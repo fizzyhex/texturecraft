@@ -58,6 +58,28 @@ fn the_notice_runs_nothing_until_acknowledged_and_cancel_closes_it() {
     assert_eq!(h.state().session.project().name, "Material Ball");
 }
 
+/// The tick counts once the import goes ahead: canceling keeps the notice for the next time.
+#[test]
+fn the_notice_can_be_turned_off_from_itself() {
+    let mut h = harness();
+    for (button, shown_next) in [("Cancel", true), ("I understand, convert", false)] {
+        import_ui::ask(h.state_mut(), ImportTask::bytes("broken.file", vec![0, 1, 2]));
+        h.run_steps(2);
+        h.get_by_label("Don't show this again").click();
+        h.run_steps(2);
+        h.get_by_label(button).click();
+        h.step();
+        until_finished(&mut h);
+        assert_eq!(h.state().ui.prefs.import_notice, shown_next, "after {button}");
+        h.state_mut().import = None;
+    }
+    import_ui::ask(h.state_mut(), ImportTask::bytes("broken.file", vec![0, 1, 2]));
+    h.step();
+    assert!(!matches!(h.state().import, Some(ImportUi::Notice { .. })), "the import starts at once");
+    until_finished(&mut h);
+    assert!(matches!(h.state().import, Some(ImportUi::Failed { .. })));
+}
+
 #[test]
 fn a_failed_conversion_turns_the_progress_window_into_the_error_view() {
     let mut h = harness();
