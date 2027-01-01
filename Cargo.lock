@@ -1844,7 +1844,7 @@ dependencies = [
 [[package]]
 name = "craft-material-graph"
 version = "0.1.0"
-source = "git+https://github.com/fizzyhex/craft-libs?rev=3484aa2d5dbd4d5ae05cbef028d134288afaaeb8#3484aa2d5dbd4d5ae05cbef028d134288afaaeb8"
+source = "git+https://github.com/fizzyhex/craft-libs?rev=bd4a8375a83ec9d9c2edef838bd307e2900ea96c#bd4a8375a83ec9d9c2edef838bd307e2900ea96c"
 dependencies = [
  "libm",
  "rayon",
@@ -1853,7 +1853,7 @@ dependencies = [
 [[package]]
 name = "craft-material-graph-wgpu"
 version = "0.1.0"
-source = "git+https://github.com/fizzyhex/craft-libs?rev=3484aa2d5dbd4d5ae05cbef028d134288afaaeb8#3484aa2d5dbd4d5ae05cbef028d134288afaaeb8"
+source = "git+https://github.com/fizzyhex/craft-libs?rev=bd4a8375a83ec9d9c2edef838bd307e2900ea96c#bd4a8375a83ec9d9c2edef838bd307e2900ea96c"
 dependencies = [
  "bytemuck",
  "craft-material-graph",
@@ -2185,7 +2185,7 @@ dependencies = [
 [[package]]
 name = "craft-spp-reader"
 version = "0.1.0"
-source = "git+https://github.com/fizzyhex/craft-libs?rev=3484aa2d5dbd4d5ae05cbef028d134288afaaeb8#3484aa2d5dbd4d5ae05cbef028d134288afaaeb8"
+source = "git+https://github.com/fizzyhex/craft-libs?rev=bd4a8375a83ec9d9c2edef838bd307e2900ea96c#bd4a8375a83ec9d9c2edef838bd307e2900ea96c"
 dependencies = [
  "adler2",
  "crc32fast",
