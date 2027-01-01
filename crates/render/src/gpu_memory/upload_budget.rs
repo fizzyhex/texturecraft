@@ -141,6 +141,13 @@ pub(crate) fn begin_band(
     if let Some(budget) = budget {
         budget.check()?;
     }
+    #[cfg(all(test, not(target_arch = "wasm32")))]
+    if let Some(bands) = crate::gpu_composite::FAILING_UPLOAD_BAND.get() {
+        crate::gpu_composite::FAILING_UPLOAD_BAND.set(bands.checked_sub(1));
+        if bands == 0 {
+            return Err("A test failed this upload.".into());
+        }
+    }
     *pending += bytes;
     Ok(())
 }

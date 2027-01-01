@@ -28,6 +28,7 @@ mod rgba_region;
 mod tile_image_atlas;
 mod tile_pattern;
 mod tile_patterns;
+mod uploads;
 
 pub(crate) use atlas_mips::AtlasMips;
 use image_region::ImageRegion;
@@ -282,7 +283,9 @@ fn atlas_texture(device: &wgpu::Device, width: u32, height: u32, layers: u32) ->
         sample_count: 1,
         dimension: wgpu::TextureDimension::D2,
         format: wgpu::TextureFormat::R32Uint,
-        usage: wgpu::TextureUsages::TEXTURE_BINDING | wgpu::TextureUsages::COPY_DST,
+        usage: wgpu::TextureUsages::TEXTURE_BINDING
+            | wgpu::TextureUsages::COPY_DST
+            | if cfg!(test) { wgpu::TextureUsages::COPY_SRC } else { wgpu::TextureUsages::empty() },
         view_formats: &[],
     })
 }
@@ -344,6 +347,136 @@ mod tests {
         atlas.append_raw(&mut raw, 0);
 
         assert_eq!(raw[..2], [3, 2]);
+    }
+
+    /// Every word of an atlas texture
+    #[cfg(not(target_arch = "wasm32"))]
+    fn texels((device, queue): (&wgpu::Device, &wgpu::Queue), atlas: &TileImageAtlas) -> Vec<u32> {
+        let texture = atlas.view.texture();
+        let size = texture.size();
+        let row = (size.width * 4).next_multiple_of(wgpu::COPY_BYTES_PER_ROW_ALIGNMENT);
+        let buffer = device.create_buffer(&wgpu::BufferDescriptor {
+            label: None,
+            size: u64::from(row * size.height * size.depth_or_array_layers),
+            usage: wgpu::BufferUsages::COPY_DST | wgpu::BufferUsages::MAP_READ,
+            mapped_at_creation: false,
+        });
+        let mut encoder = device.create_command_encoder(&Default::default());
+        encoder.copy_texture_to_buffer(
+            texture.as_image_copy(),
+            wgpu::TexelCopyBufferInfo {
+                buffer: &buffer,
+                layout: wgpu::TexelCopyBufferLayout { offset: 0, bytes_per_row: Some(row), rows_per_image: Some(size.height) },
+            },
+            size,
+        );
+        queue.submit([encoder.finish()]);
+        buffer.slice(..).map_async(wgpu::MapMode::Read, |result| result.unwrap());
+        device.poll(wgpu::PollType::wait_indefinitely()).unwrap();
+        let bytes = buffer.slice(..).get_mapped_range().unwrap().to_vec();
+        bytes.chunks_exact(row as usize).flat_map(|line| bytemuck::pod_collect_to_vec::<u8, u32>(&line[..size.width as usize * 4])).collect()
+    }
+
+    /// A graph output of `comps` components with its halved levels
+    #[cfg(not(target_arch = "wasm32"))]
+    fn cooked_image(side: u32, comps: usize, seed: u32) -> (Arc<str>, TileImage, Arc<Vec<Mip>>) {
+        let mut image = TileImage::new(side, side, comps);
+        for y in 0..side {
+            for x in 0..side {
+                let value = |lane: u32| ((x * 977 + y * 3571 + lane * 7919 + 1).wrapping_mul(seed * 2 + 1) % 65536) as u16;
+                image.set(x, y, &[0, 1, 2, 3].map(value)[..comps]);
+            }
+        }
+        let cooked = texturecraft_compose::Cooked::new(BTreeMap::from([("out".to_owned(), image.clone())]), Default::default());
+        let levels = cooked.output_mips("out", false).unwrap();
+        (format!("cook {seed}").into(), image, levels)
+    }
+
+    /// One of many images changes: the atlas keeps its texture, writes that image alone with its levels, and holds what a
+    /// new atlas holds. Another size, count, encoding or set of levels is laid out anew, and a failure leaves no atlas.
+    #[cfg(not(target_arch = "wasm32"))]
+    #[test]
+    fn a_changed_image_replaces_its_texels_in_the_atlas() {
+        let Some(gpu) = crate::gpu_composite::oracle::headless() else { return };
+        let gpu = (&gpu.device, &gpu.queue);
+        let authored = |seed: usize, scale: f32, [w, h]: [u32; 2]| {
+            let texel = |i: usize| [0, 1, 2, 3].map(|lane| ((i * 7 + lane * 31) * seed % 256) as f32 / scale);
+            Arc::new(ImageRes::new(w, h, (0..(w * h) as usize).map(texel).collect(), true))
+        };
+        let masks = [authored(3, 255.0, [70, 130]), authored(5, 255.0, [9, 4])];
+        let other_mask = authored(11, 255.0, [70, 130]);
+        let photos = [authored(7, 255.0, [64, 64]), authored(9, 2.7, [33, 20])];
+        let (other_photo, float_photo, wide_photo) = (authored(13, 255.0, [64, 64]), authored(13, 2.7, [64, 64]), authored(13, 255.0, [80, 64]));
+        let cooks = [cooked_image(128, 4, 1), cooked_image(64, 1, 2), cooked_image(128, 4, 3), cooked_image(64, 1, 4), cooked_image(256, 4, 5)];
+        let [color, grey, other_color, other_grey, large] =
+            cooks.each_ref().map(|(key, image, levels)| (ColorImage::Cooked { key, name: "out", image, srgb: false, levels: Some(levels) }, AtlasMips::Stored));
+        let plane = [RawPlane { size: [3, 2], texels: Arc::new(vec![0.5, -1.0, f32::NEG_INFINITY, 2.0, 3.0, 4.0]), raster: None }];
+        let other_plane = [RawPlane { size: [3, 2], texels: Arc::new(vec![6.0; 6]), raster: None }];
+
+        let old_gray = [&masks[0], &masks[1]];
+        let old = [(ColorImage::Authored(&photos[0]), AtlasMips::LinearColor), (ColorImage::Authored(&photos[1]), AtlasMips::None), color, grey];
+        let replaced = |index: usize, image| {
+            let mut images = old.to_vec();
+            images[index] = image;
+            images
+        };
+        let photo = |image| replaced(0, (ColorImage::Authored(image), AtlasMips::LinearColor));
+        let cases = [
+            ("nothing", old_gray.to_vec(), old.to_vec(), &plane, true),
+            ("a mask image", vec![&other_mask, &masks[1]], old.to_vec(), &plane, true),
+            ("an image with levels", old_gray.to_vec(), photo(&other_photo), &plane, true),
+            ("a graph's colour output", old_gray.to_vec(), replaced(2, other_color), &plane, true),
+            ("a graph's grey output", old_gray.to_vec(), replaced(3, other_grey), &plane, true),
+            ("two images", vec![&other_mask, &masks[1]], replaced(2, other_color), &plane, true),
+            ("an image's size", old_gray.to_vec(), photo(&wide_photo), &plane, false),
+            ("a graph's size", old_gray.to_vec(), replaced(2, large), &plane, false),
+            ("an image's encoding", old_gray.to_vec(), photo(&float_photo), &plane, false),
+            ("an image's levels", old_gray.to_vec(), replaced(0, (ColorImage::Authored(&photos[0]), AtlasMips::None)), &plane, false),
+            ("one image fewer", old_gray.to_vec(), old[..3].to_vec(), &plane, false),
+            ("one mask more", vec![&masks[0], &masks[1], &other_mask], old.to_vec(), &plane, false),
+            ("a raw plane", old_gray.to_vec(), old.to_vec(), &other_plane, false),
+        ];
+        for (what, gray, color, raw, keeps) in cases {
+            let held = TileImageAtlas::new(gpu, &old_gray, &old, &plane, None, None, false).unwrap();
+            let texture = held.view.texture().clone();
+
+            let atlas = TileImageAtlas::refresh(Some(held), gpu, &gray, &color, raw, None, None, false).unwrap();
+            let whole = TileImageAtlas::new(gpu, &gray, &color, raw, None, None, false).unwrap();
+
+            assert_eq!(*atlas.view.texture() == texture, keeps, "{what}: the texture is kept");
+            assert!(atlas.matches(&gray, &color, raw), "{what}");
+            assert!(texels(gpu, &atlas) == texels(gpu, &whole), "{what}: the texels of a new atlas");
+            let words = |atlas: &TileImageAtlas| {
+                let mut words = Vec::new();
+                for index in 0..color.len() {
+                    atlas.append_rgba(&mut words, index, true);
+                }
+                atlas.append_raw(&mut words, 0);
+                words
+            };
+            assert_eq!(words(&atlas), words(&whole), "{what}: the layout of a new atlas");
+        }
+
+        // Only the changed image is written: a mark over an unchanged one stays
+        let held = TileImageAtlas::new(gpu, &old_gray, &old, &plane, None, None, false).unwrap();
+        let [x, y, z] = held.regions[1].origin;
+        gpu.1.write_texture(
+            wgpu::TexelCopyTextureInfo { origin: wgpu::Origin3d { x, y, z }, ..held.view.texture().as_image_copy() },
+            bytemuck::bytes_of(&0xdead_beef_u32),
+            wgpu::TexelCopyBufferLayout { offset: 0, bytes_per_row: Some(4), rows_per_image: None },
+            wgpu::Extent3d { width: 1, height: 1, depth_or_array_layers: 1 },
+        );
+        let atlas = TileImageAtlas::refresh(Some(held), gpu, &old_gray, &replaced(2, other_color), &plane, None, None, false).unwrap();
+        assert!(texels(gpu, &atlas).contains(&0xdead_beef));
+
+        // The failed upload takes the atlas with it; the next one is whole
+        let cancelled = UploadBudget::new(u64::MAX, u64::MAX);
+        cancelled.cancel();
+        let changed = [&other_mask, &masks[1]];
+        assert!(TileImageAtlas::refresh(Some(atlas), gpu, &changed, &old, &plane, None, Some(&cancelled), false).is_err());
+        let atlas = TileImageAtlas::refresh(None, gpu, &changed, &old, &plane, None, None, false).unwrap();
+        let whole = TileImageAtlas::new(gpu, &changed, &old, &plane, None, None, false).unwrap();
+        assert!(texels(gpu, &atlas) == texels(gpu, &whole));
     }
 
     #[test]

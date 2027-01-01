@@ -2,7 +2,7 @@ use rayon::prelude::*;
 
 use crate::gpu_memory::upload_budget::UploadBudget;
 
-#[derive(Clone, Copy)]
+#[derive(Clone, Copy, PartialEq, Eq)]
 pub(super) enum RgbaEncoding {
     Bytes = 1,
     Shorts = 2,

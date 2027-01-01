@@ -1308,10 +1308,11 @@ impl GpuCompositor {
         }
 
         if self.tile_images.get(&ts).is_none_or(|atlas| !atlas.matches(&gray, &color, raw)) {
-            self.tile_images.remove(&ts);
+            let held = self.tile_images.remove(&ts);
             let preview = self.preview;
             #[cfg(not(target_arch = "wasm32"))]
             if is_warm_set(ts) {
+                drop(held);
                 let gray: Vec<_> = gray.into_iter().cloned().collect();
                 let color: Vec<_> = color.into_iter().map(|(image, mips)| (image.retain(), mips)).collect();
                 let raw = raw.to_vec();
@@ -1331,7 +1332,7 @@ impl GpuCompositor {
             if self.projector_depth.is_none() && raw.iter().any(|plane| plane.raster.is_some()) {
                 self.projector_depth = Some(crate::gpu_image_source::GpuProjectorDepth::new(device)?);
             }
-            let atlas = TileImageAtlas::new((device, queue), &gray, &color, raw, self.projector_depth.as_ref(), None, preview)?;
+            let atlas = TileImageAtlas::refresh(held, (device, queue), &gray, &color, raw, self.projector_depth.as_ref(), None, preview)?;
             self.tile_images.insert(ts, atlas);
         }
         Ok(self.tile_images.get(&ts))
@@ -3325,6 +3326,63 @@ mod tests {
         eprintln!("Tracked bytes: {working_bytes} working, {refused_bytes} after refusal, {published_bytes} published, {released_bytes} after release");
 
         assert_eq!(refused, MATERIAL_CACHE_BUDGET_BUSY, "working memory can clear before the next attempt");
+    }
+
+    /// An image upload that fails partway leaves no half-written atlas: the next composite shows the new images
+    #[test]
+    fn a_failed_image_upload_drops_the_atlas() {
+        use crate::readback::Readback;
+        use texturecraft_compose::ImageRes;
+        use texturecraft_core::{Fill, Layer, Source};
+
+        let Some(mut gpu) = Headless::for_required_tests() else { return };
+        let (device, queue) = (&gpu.device, &gpu.queue);
+        let size = (128, 128);
+        let mut project = Project::new("Images", "builtin:plane");
+        project.texture_sets.push(TextureSet::new("Plane", 0, size.0));
+        let fill =
+            Fill { sources: BTreeMap::from([(Channel::BaseColor, Source::image("color")), (Channel::Roughness, Source::image("grain"))]), ..Fill::default() };
+        let layer = Layer::new(project.alloc_id(), "Images", LayerKind::Fill(fill), &[Channel::BaseColor, Channel::Roughness]);
+        project.insert_layer(0, layer, None, false).unwrap();
+        let mesh = Arc::new(primitives::plane(1.0, 1));
+        let gbuf = Arc::new(UvGBuffer::new(&mesh, 0, size.0, size.1).unwrap());
+        let image = |seed: usize| {
+            let texel = |i: usize| [0, 1, 2, 3].map(|lane| if lane == 3 { 1.0 } else { ((i * 7 + lane * 31) * seed % 256) as f32 / 255.0 });
+            Arc::new(ImageRes::new(size.0, size.1, (0..(size.0 * size.1) as usize).map(texel).collect(), true))
+        };
+        let (grain, old, new) = (image(3), image(5), image(11));
+        let program = |color: &Arc<ImageRes>| {
+            let mut program = CompositeProgram::try_compile_region(&project, &PixelStore::default(), 0, None).unwrap();
+            program.set_tile_images(&ImageStore::from([("color".into(), color.clone()), ("grain".into(), grain.clone())]));
+            program.set_surface_inputs(&mesh, &gbuf, None).unwrap();
+            program
+        };
+        let (old, new) = (program(&old), program(&new));
+        gpu.renderer.set_texture_sets(device, queue, &[(size, 0)], 1);
+        gpu.renderer.composite_on_gpu(device, queue, 0, &old).unwrap();
+        let output = gpu.renderer.display_textures()[0][DisplayKind::BaseColor as usize];
+        let compose = |compositor: &mut GpuCompositor, program: &CompositeProgram| {
+            compositor.compose((device, queue), program, (0, size, 0, None), &[output], &mut MipsDirty::Clean)?;
+            Ok::<_, String>(Readback::blocking(device, queue, output).unwrap().2)
+        };
+        let expected = compose(&mut GpuCompositor::new(device), &new).unwrap();
+        let mut compositor = GpuCompositor::new(device);
+        let before = compose(&mut compositor, &old).unwrap();
+
+        assert!(before != expected);
+        assert!(compositor.tile_images.contains_key(&0));
+
+        // The second band of the changed image
+        FAILING_UPLOAD_BAND.set(Some(1));
+        let failed = compose(&mut compositor, &new);
+
+        assert_eq!(FAILING_UPLOAD_BAND.take(), None, "the failing band was reached");
+        assert!(failed.is_err());
+        assert!(compositor.tile_images.is_empty(), "the half-written atlas is gone");
+        assert!(compose(&mut compositor, &new).unwrap() == expected);
+
+        // Back again over the kept texture
+        assert!(compose(&mut compositor, &old).unwrap() == before);
     }
 
     #[test]

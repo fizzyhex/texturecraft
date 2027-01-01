@@ -1,9 +1,9 @@
+use super::uploads::Uploads;
 use super::{
-    Arc, AtlasIdentity, AtlasMips, ColorImage, ColorPart, IMAGE_ROWS, ImageRegion, ImageRes, RawPlane, RgbaLevel, RgbaRegion, Weak, arrange_images,
-    atlas_texture,
+    Arc, AtlasIdentity, AtlasMips, ColorImage, ColorPart, ImageRegion, ImageRes, RawPlane, RgbaLevel, RgbaRegion, Weak, arrange_images, atlas_texture,
 };
 
-use crate::gpu_memory::upload_budget::{UploadBudget, begin_band};
+use crate::gpu_memory::upload_budget::UploadBudget;
 
 pub(crate) struct TileImageAtlas {
     pub(super) images: Vec<AtlasIdentity>,
@@ -28,8 +28,7 @@ impl TileImageAtlas {
                 .zip(gray.iter().map(|&image| ColorImage::Authored(image)).chain(color.iter().map(|&(image, _)| image)))
                 .all(|(old, new)| old.matches(new))
             && self.color_mips.iter().eq(color.iter().map(|(_, mips)| mips))
-            && self.raw.len() == raw.len()
-            && self.raw.iter().zip(raw).all(|((old, region), new)| old.ptr_eq(&Arc::downgrade(&new.texels)) && region.size == new.size)
+            && self.holds_raw(raw)
     }
 
     pub(crate) fn is_live(&self) -> bool {
@@ -79,6 +78,86 @@ impl TileImageAtlas {
         offset
     }
 
+    /// The atlas of these images: `held` with only the images that changed uploaded again where the rest of its layout
+    /// stays (an edit cooks one graph of many again), else a new one. A failure gives `held` up too, as it may be half
+    /// written.
+    #[allow(clippy::too_many_arguments)]
+    pub(crate) fn refresh(
+        held: Option<Self>,
+        gpu: (&wgpu::Device, &wgpu::Queue),
+        gray: &[&Arc<ImageRes>],
+        color: &[(ColorImage<'_>, AtlasMips)],
+        raw: &[RawPlane],
+        depth: Option<&crate::gpu_image_source::GpuProjectorDepth>,
+        budget: Option<&UploadBudget>,
+        preview: bool,
+    ) -> Result<Self, String> {
+        if let Some(mut atlas) = held
+            && atlas.replace_images(gpu, gray, color, raw, budget, preview)?
+        {
+            return Ok(atlas);
+        }
+        Self::new(gpu, gray, color, raw, depth, budget, preview)
+    }
+
+    /// Upload the images that differ from the held ones into their places. False, with nothing written, when the images
+    /// would be laid out otherwise or a raw plane changed.
+    fn replace_images(
+        &mut self,
+        gpu: (&wgpu::Device, &wgpu::Queue),
+        gray: &[&Arc<ImageRes>],
+        color: &[(ColorImage<'_>, AtlasMips)],
+        raw: &[RawPlane],
+        budget: Option<&UploadBudget>,
+        preview: bool,
+    ) -> Result<bool, String> {
+        if self.regions.len() != gray.len() || self.color.len() != color.len() || !self.holds_raw(raw) {
+            return Ok(false);
+        }
+
+        let (held_gray, held_color) = self.images.split_at(gray.len());
+        let changed_gray: Vec<_> = (0..gray.len()).filter(|&index| !held_gray[index].matches(ColorImage::Authored(gray[index]))).collect();
+        if changed_gray.iter().any(|&index| self.regions[index].size != [gray[index].width.max(1), gray[index].height.max(1)]) {
+            return Ok(false);
+        }
+
+        let mut changed_color = Vec::new();
+        for (index, &(image, mips)) in color.iter().enumerate() {
+            if held_color[index].matches(image) && self.color_mips[index] == mips {
+                continue;
+            }
+
+            let parts = image.parts(mips, budget)?;
+            if !self.color[index].holds(&parts) {
+                return Ok(false);
+            }
+            changed_color.push((index, parts));
+        }
+
+        let mut uploads = Uploads { gpu, texture: self.view.texture(), budget, preview, pixels: Vec::new(), pending: 0 };
+        for &index in &changed_gray {
+            uploads.gray(gray[index], &self.regions[index])?;
+        }
+        for (index, parts) in &changed_color {
+            for (&(texels, _, encoding), planes) in parts.iter().zip(self.color[*index].parts_planes()) {
+                uploads.color(texels, encoding, planes)?;
+            }
+        }
+        for index in changed_gray {
+            self.images[index] = AtlasIdentity::of(ColorImage::Authored(gray[index]));
+        }
+        for (index, _) in changed_color {
+            let (image, mips) = color[index];
+            self.images[gray.len() + index] = AtlasIdentity::of(image);
+            self.color_mips[index] = mips;
+        }
+        Ok(true)
+    }
+
+    fn holds_raw(&self, raw: &[RawPlane]) -> bool {
+        self.raw.len() == raw.len() && self.raw.iter().zip(raw).all(|((old, region), new)| old.ptr_eq(&Arc::downgrade(&new.texels)) && region.size == new.size)
+    }
+
     /// Upload `gray` (one plane each), `color` (one to four planes each by encoding, plus the
     /// chosen halved levels) and `raw` (one exact-f32 plane each, `depth` rasterizing the planes
     /// the GPU writes) into one array texture. A `preview` compositor's upload waits for its
@@ -109,39 +188,10 @@ impl TileImageAtlas {
             budget.reserve(bytes)?;
         }
         let texture = atlas_texture(device, extent[0], extent[1], extent[2]);
-        let mut pixels = Vec::new();
-        let mut pending = 0;
-        type PackRows<'a> = &'a mut dyn FnMut(u32, u32, u32, &mut Vec<u32>);
-        let mut upload = |region: &ImageRegion, pack: PackRows<'_>| -> Result<(), String> {
-            let [width, height] = region.size;
-            for top in (0..height).step_by(IMAGE_ROWS) {
-                let rows = (height - top).min(IMAGE_ROWS as u32);
-                let bytes = u64::from(width) * u64::from(rows) * 4;
-                begin_band(device, queue, budget, &mut pending, bytes, preview)?;
-                pixels.clear();
-                pack(top, rows, width, &mut pixels);
-                queue.write_texture(
-                    wgpu::TexelCopyTextureInfo {
-                        origin: wgpu::Origin3d { x: region.origin[0], y: region.origin[1] + top, z: region.origin[2] },
-                        ..texture.as_image_copy()
-                    },
-                    bytemuck::cast_slice(&pixels),
-                    wgpu::TexelCopyBufferLayout { offset: 0, bytes_per_row: Some(width * 4), rows_per_image: None },
-                    wgpu::Extent3d { width, height: rows, depth_or_array_layers: 1 },
-                );
-            }
-            Ok(())
-        };
+        let mut uploads = Uploads { gpu: (device, queue), texture: &texture, budget, preview, pixels: Vec::new(), pending: 0 };
         let (gray_regions, mut remaining) = regions.split_at(gray.len());
         for (image, region) in gray.iter().zip(gray_regions) {
-            upload(region, &mut |top, rows, width, words| {
-                let first = top as usize * width as usize;
-                let end = first + rows as usize * width as usize;
-                words.extend((first..end).map(|index| {
-                    let [r, g, b, _] = image.rgba.get(index).copied().unwrap_or_default();
-                    ((r + g + b) / 3.0).to_bits()
-                }));
-            })?;
+            uploads.gray(image, region)?;
         }
         let mut color_layout = Vec::new();
         for parts in &color_parts {
@@ -149,9 +199,7 @@ impl TileImageAtlas {
             for &(texels, size, encoding) in parts {
                 let (planes, rest) = remaining.split_at(encoding.planes());
                 remaining = rest;
-                for (lane, plane) in planes.iter().enumerate() {
-                    upload(plane, &mut |top, rows, width, words| texels.pack_rows(encoding, lane, top, rows, width, words))?;
-                }
+                uploads.color(texels, encoding, planes)?;
                 uploaded.push(RgbaLevel { size, encoding, planes: planes.to_vec() });
             }
             let mut uploaded = uploaded.into_iter();
@@ -176,7 +224,7 @@ impl TileImageAtlas {
                         budget.reserve(bytes)?;
                     }
                 }
-                None => upload(region, &mut |top, rows, width, words| {
+                None => uploads.write(region, &mut |top, rows, width, words| {
                     let first = top as usize * width as usize;
                     let end = first + rows as usize * width as usize;
                     words.extend((first..end).map(|index| plane.texels.get(index).copied().unwrap_or_default().to_bits()));
