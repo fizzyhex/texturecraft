@@ -84,6 +84,8 @@ const GRAPH_IMAGE_NORMAL: u32 = 11;
 const GRAPH_IMAGE_DATA: u32 = 12;
 /// [`GRAPH_IMAGE_NORMAL`] turned by the rotation of the fill's UV projection (`FillNormals::turn`)
 const GRAPH_IMAGE_TURNED_NORMAL: u32 = 13;
+/// `ext[0]` of a graph read bilinearly on its mip levels (GRAPH_BILINEAR_LEVELS in composite.wgsl)
+const GRAPH_BILINEAR_LEVELS: u32 = 3;
 
 /// Cooked output lookup at the resolution of the GPU program, without evaluating graphs on the UI thread.
 #[derive(Clone, Copy)]
@@ -904,10 +906,17 @@ fn graph_operation(
     let tiles = inputs.tile_grid.map_or(1, |grid| grid.cols * grid.rows);
     let from_use = dynamic || texturecraft_compose::eval::cooked_by_compositor(graph, projection, tiles);
     let light = prefilter && !inputs.minified.is_native() && channel == ChannelKind::Color;
-    let Some((binding, alpha_slot, light)) = inputs.graph_image(graph, output, alpha, owner, from_use, (prefilter, light))? else { return Ok(None) };
+    let bilinear_levels = !dynamic && texturecraft_compose::eval::reads_bilinear_levels(inputs.minified, graph, projection);
+    if bilinear_levels && inputs.has_scaled_tiles() {
+        return Err("A bilinear graph fill on UV tiles of different sizes uses CPU compositing.");
+    }
+
+    let Some((binding, alpha_slot, light)) = inputs.graph_image(graph, output, alpha, owner, from_use, (prefilter || bilinear_levels, light))? else {
+        return Ok(None);
+    };
     let mut op = Operation { ids: [0, IMAGE_SOURCE_OPCODE, binding, kind], ..Operation::zeroed() };
     op.procedural[1] = alpha_slot;
-    op.ext[0] = u32::from(prefilter) + u32::from(light);
+    op.ext[0] = if bilinear_levels { GRAPH_BILINEAR_LEVELS } else { u32::from(prefilter) + u32::from(light) };
     op.procedural[2] = u32::from(texturecraft_compose::eval::cook_spans_atlas(graph, projection, tiles));
     let unsupported = "An imported graph uses a projection that uses CPU compositing.";
     if dynamic {
@@ -952,7 +961,7 @@ fn placed_uv_projection(op: &mut Operation, scale: &[f32; 2], rotation: f32, off
 /// `ext[0]` of an authored image read Bilinear HQ through a placed projection: each tap reads the
 /// level of its footprint, as the CPU's placed reads do (compose `eval::placed_image`). 2 marks an
 /// sRGB colour read, whose halved levels are linear (`ImageUse::MipmappedColor`), 1 any other read.
-/// A graph's prefilter word is the same, 2 only under the measured rules (`graph_operation`).
+/// A graph's prefilter word is the same, 2 only under the measured rules, or [`GRAPH_BILINEAR_LEVELS`] (`graph_operation`).
 fn placed_image_levels(channel: ChannelKind) -> u32 {
     if channel == ChannelKind::Color { 2 } else { 1 }
 }
@@ -4056,6 +4065,74 @@ mod procedural_tests {
             let (_, _, actual_color) = Readback::blocking(&gpu.device, &gpu.queue, gpu.renderer.display_textures()[0][0]).unwrap();
             for (at, (gpu, cpu)) in actual.iter().chain(&actual_color).zip(expected.iter().chain(&color)).enumerate() {
                 assert!(gpu.abs_diff(*cpu) <= 2, "scaled graph {index} sample {at}: GPU {gpu}, CPU {cpu}");
+            }
+        }
+    }
+
+    /// A bilinear graph tiled over the UVs reads its lagging mip levels, its matte too, as the CPU does
+    /// (`texturecraft_compose::minify::Minify::bilinear`).
+    #[test]
+    fn minified_bilinear_graph_fills_match_the_cpu() {
+        use texturecraft_compose::{Composite, composite_tiles, eval::prepare_texture_set_graphs, tile_bytes};
+        use texturecraft_core::{CompositeRules, HeightNormal};
+
+        let Some(mut gpu) = Headless::for_required_tests() else { return };
+        let mesh = Arc::new(primitives::plane(1.0, 1));
+        let gbuf = Arc::new(UvGBuffer::new(&mesh, 0, TILE, TILE).unwrap());
+        let channels = [Channel::BaseColor, Channel::Roughness];
+        let mut graphs = GraphStore::default();
+        let mut graph = GraphRef::new(
+            graphs.add_text(concat!(
+                "format 3\nsize 64\nnode 1 pixel_processor expr=\"step(0.5,fract(u*32))*0.6+step(0.5,fract(v*8+u*4))*0.4\"\n",
+                "node 2 pixel_processor expr=\"0.4+0.6*step(0.5,fract(v*32+u*16))\"\noutput pattern 1\noutput matte 2\n"
+            )),
+            "stripes",
+        );
+        graph.output = Some("pattern".into());
+        graph.alpha_output = Some("matte".into());
+        graph.unfiltered = true;
+
+        let mut project = Project::new("Bilinear graph fill", "builtin:plane");
+        project.rules = CompositeRules::measured(HeightNormal::Backward);
+        project.texture_sets.push(TextureSet::new("Plane", 0, TILE));
+        let id = project.alloc_id();
+        let sources = channels.map(|channel| (channel, Source::Graph(Box::new(graph.clone()))));
+        let fill = Fill { sources: BTreeMap::from(sources), ..Default::default() };
+        project.insert_layer(0, Layer::new(id, "Graph", LayerKind::Fill(fill), &channels), None, true).unwrap();
+
+        let pixels = PixelStore::default();
+        let baked = BakedMaps::default();
+        let images = ImageStore::default();
+        // image pixels per texel: below, at and between the levels, then of uneven sides, turned
+        for (spans, rotation) in [([3.0; 2], 0.0), ([4.0; 2], 0.0), ([5.0; 2], 0.0), ([14.0; 2], 0.0), ([15.0, 2.0], 0.0), ([3.3, 7.9], 29.0)] {
+            let LayerKind::Fill(fill) = &mut project.layers.get_mut(&id).unwrap().kind else { panic!("expected the graph fill") };
+            fill.projection = Projection::Uv { scale: spans.map(|span| span * TILE as f32 / 64.0), rotation, offset: [0.11, 0.27] };
+            let inputs = Inputs {
+                project: &project,
+                ts: 0,
+                mesh: &mesh,
+                gbuf: &gbuf,
+                pixels: &pixels,
+                baked: &baked,
+                block_scales: project.texture_sets[0].block_scales(),
+                preview: None,
+                images: &images,
+                graphs: &graphs,
+                bounds: mesh.bounds(),
+            };
+            prepare_texture_set_graphs(&inputs);
+            let mut program = CompositeProgram::try_compile_inputs(&inputs, None).unwrap();
+            program.set_surface_inputs(&mesh, &gbuf, Some(&baked)).unwrap();
+            gpu.renderer.set_texture_sets(&gpu.device, &gpu.queue, &[((TILE, TILE), 0)], 1);
+            gpu.renderer.composite_on_gpu(&gpu.device, &gpu.queue, 0, &program).unwrap();
+
+            let mut cpu = Composite::new(&channels, TILE);
+            composite_tiles(&inputs, &mut cpu, &[(0, 0)]);
+            for (texture, kind) in [(0, DisplayKind::BaseColor), (1, DisplayKind::Orm)] {
+                let expected = tile_bytes(&cpu, &baked, texturecraft_core::AoMixing::Multiply, kind, 0, 0);
+                let (_, _, actual) = Readback::blocking(&gpu.device, &gpu.queue, gpu.renderer.display_textures()[0][texture]).unwrap();
+                let worst = actual.iter().zip(&expected).map(|(gpu, cpu)| gpu.abs_diff(*cpu)).max();
+                assert!(worst.is_some_and(|worst| worst <= 2), "{kind:?} at {spans:?} turned {rotation}: {worst:?}");
             }
         }
     }

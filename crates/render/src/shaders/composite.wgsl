@@ -108,6 +108,8 @@ const PASSTHROUGH_STACK: u32 = 0x80000000u;
 override enable_placed_uv: bool = false;
 const SPATIAL_FILTER_OPCODE: u32 = 36u;
 const PAINT_OPCODE: u32 = 10u;
+// A graph image read bilinearly on its mip levels, in ext.x
+const GRAPH_BILINEAR_LEVELS: u32 = 3u;
 const COLOR_SELECTION_OPCODE: u32 = 38u;
 
 struct GraphSurfaceAxes {
@@ -860,6 +862,14 @@ fn minify(across: vec2<f32>, down: vec2<f32>) -> Minify {
     let between = fract(detail);
     let lean = between * between * between * (between * (between * 6.0 - 15.0) + 10.0);
     return Minify(u32(detail), lean, min(span - 1.0, 1.0));
+}
+
+// compose Minify::bilinear of a texel spanning `across` and `down` image pixels: one read, its weight left to `share` 0
+fn minify_bilinear(across: vec2<f32>, down: vec2<f32>) -> Minify {
+    let span = (length(across) + length(down)) / 2.0;
+    if !(span > 1.0 && span <= 3.402823466e38) { return Minify(0u, 0.0, 0.0); }
+    let detail = max(log2(span) - 1.5, 0.0);
+    return Minify(u32(detail), clamp((fract(detail) - 0.5) * 1.5 + 0.5, 0.0, 1.0), 0.0);
 }
 
 // Read `index` of the nine (compose Minify::read): its steps across and down in texels and its weight. The last is the

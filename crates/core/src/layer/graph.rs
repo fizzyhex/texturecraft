@@ -142,7 +142,8 @@ pub struct GraphRef {
     #[serde(default)]
     pub seed: u32,
     /// Read through a projection at one point per texel (bilinear) even where its output is minified, not prefiltered
-    /// through mip levels: a fill set to bilinear filtering.
+    /// through mip levels: a fill set to bilinear filtering. Under the measured rules a graph tiled over the UVs is read
+    /// so on coarser levels than its footprint's (compose's `Minify::bilinear`).
     #[serde(default, skip_serializing_if = "std::ops::Not::not")]
     pub unfiltered: bool,
 }

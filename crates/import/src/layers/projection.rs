@@ -13,7 +13,7 @@
 //! | `projection` 3, 4 (spherical, cylindrical) | [`PlacedMode::Spherical`], [`PlacedMode::Cylindrical`] (`cylinderCullingAngle` × 360°, `cylinderHideCaps`) | approximated: the modes are not measured |
 //! | `projection` 7 (warp) + `dddGrid` | [`PlacedMode::Warp`]: the volume as above, `gridSize` (columns, rows), the vertices row by row with `position3D` as grid positions, `positionUV` (v up) as the image coordinate (u, 1 − v), the four tangents as handles; `depth` the projection depth, `depthCulling*` its falloff | approximated: TextureCraft's own Bézier warp, not measured |
 //! | `projection` 7 with a malformed grid, anything else | UV, identity | approximated |
-//! | `filtering` 2, 0 | graphs prefiltered or read bilinearly ([`bilinear`]); images read on the level of their footprint or bilinearly from the full image ([`sampling`]); under the measured rules a minified graph or image is read nine times a third of the texel apart, colours in linear light (once in documents older than format 55, `core::MinifiedReads`) | exact; other values approximated as prefiltered |
+//! | `filtering` 2, 0 | graphs prefiltered or read bilinearly ([`bilinear`]); images read on the level of their footprint or bilinearly from the full image ([`sampling`]); under the measured rules a minified graph or image is read nine times a third of the texel apart, colours in linear light (once in documents older than format 55, `core::MinifiedReads`), and a bilinear graph tiled over the UVs once between lagging mip levels (`compose::minify::Minify::bilinear`) | exact; other values approximated as prefiltered |
 //!
 //! The volume of the volume modes: its frame is the stored mesh's normalised coordinates, centred on their origin, one
 //! scene unit being 2. A mesh is normalised to -1 … 1 along its largest extent when it is first added, so the frame is its
@@ -103,7 +103,7 @@ fn uv_placement(t: &UvTransform, wrap: bool) -> ([f32; 2], f32, [f32; 2]) {
 }
 
 /// The file's fill filtering 0 (bilinear): the fill's graph is read at one point per texel, not prefiltered (2, the
-/// default, smooth, prefilters a minified image).
+/// default, smooth, prefilters a minified image). Tiled over the UVs, that point is read on lagging mip levels.
 pub fn bilinear(fill: &FillEffect) -> bool {
     fill.filtering == FILTERING_BILINEAR
 }

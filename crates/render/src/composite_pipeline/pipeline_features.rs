@@ -156,6 +156,7 @@ impl PipelineFeatures {
                 include_str!("../shaders/graph_prefilter.wgsl"),
                 "fn graph_prefilters(layer: Operation) -> bool { return false; }
                  fn placed_image_read(layer: Operation) -> u32 { return 0u; }
+                 fn graph_matte_read(layer: Operation) -> u32 { return 0u; }
                  fn graph_square_tap(uv: vec2<f32>, footprint: f32) -> GraphTap { return GraphTap(uv, 0.0, vec2(0.0), vec2(0.0)); }
                  fn graph_uv_tap(layer: Operation, uv: vec2<f32>) -> GraphTap { return GraphTap(uv, 0.0, vec2(0.0), vec2(0.0)); }
                  fn graph_projection_footprint(layer: Operation, surface: Surface) -> f32 { return 0.0; }

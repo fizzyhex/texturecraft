@@ -4,15 +4,21 @@ fn graph_finite(value: f32) -> bool {
 }
 
 // A graph's cooked output read through its mip chain, or an authored image read Bilinear HQ through a placed projection
-// (ext.x 1, or 2 for an sRGB colour read on its linear levels; gpu_composite.rs placed_image_levels, graph_operation)
+// (ext.x 1, 2 for an sRGB colour read on its linear levels, or GRAPH_BILINEAR_LEVELS; gpu_composite.rs placed_image_levels,
+// graph_operation)
 fn graph_prefilters(layer: Operation) -> bool {
     return layer.ids.y == IMAGE_SOURCE_OPCODE && layer.ext.x != 0u;
 }
 
 // How graph_image_sample reads `layer`'s image: 2 an sRGB colour's linear levels, its own texels linearized to match,
-// else as it is stored
+// else as it is stored, GRAPH_BILINEAR_LEVELS once between two lagging levels
 fn placed_image_read(layer: Operation) -> u32 {
     return layer.ext.x;
+}
+
+// The same of a graph's matte, which holds no colour
+fn graph_matte_read(layer: Operation) -> u32 {
+    return select(1u, GRAPH_BILINEAR_LEVELS, layer.ext.x == GRAPH_BILINEAR_LEVELS);
 }
 
 // The planes an atlas image of `encoding` keeps per texel (gpu_tile_pattern RgbaEncoding::planes)
@@ -142,7 +148,9 @@ fn graph_image_sample(image: u32, tap: GraphTap, repeat: vec2<bool>, read: u32) 
     // TextureCraft's own rules read once between two levels, as the last of the measured reads
     var first = 8u;
     var minified = Minify(0u, 0.0, 0.0);
-    if measured_reads {
+    if read == GRAPH_BILINEAR_LEVELS {
+        minified = minify_bilinear(tap.across * size, tap.down * size);
+    } else if measured_reads {
         minified = minify(tap.across * size, tap.down * size);
         if minified.share > 0.0 { first = 0u; }
     } else {
@@ -158,7 +166,7 @@ fn graph_image_sample(image: u32, tap: GraphTap, repeat: vec2<bool>, read: u32) 
     for (var index = first; index < 9u; index++) {
         let place = minify_read(minified, index);
         var level = minified;
-        if measured_reads && !one_read && index == 8u { level = Minify(0u, 0.0, 0.0); }
+        if measured_reads && !one_read && read != GRAPH_BILINEAR_LEVELS && index == 8u { level = Minify(0u, 0.0, 0.0); }
         for (var coarser = 0u; coarser < 2u; coarser++) {
             let weight = place.z * select(1.0 - level.lean, level.lean, coarser == 1u);
             if weight <= 0.0 { continue; }

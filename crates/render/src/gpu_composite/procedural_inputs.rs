@@ -112,6 +112,11 @@ impl<'a> ProceduralInputs<'a> {
         }
     }
 
+    /// Whether a UV tile fills less than its block of the atlas.
+    pub(super) fn has_scaled_tiles(&self) -> bool {
+        self.resolution != self.block || !self.levels.is_empty()
+    }
+
     /// The bindings of `graph`'s `output` (and `alpha`) as `owner`'s use reads it: with `dynamic`, the cook the use
     /// notes (a graph reading the stack, or one the compositor gives its inputs, cooked by the CPU's preparation), else
     /// the graph's own cook. `prefilter`: whether the output is read through its mip levels, and whether those are of its

@@ -11,6 +11,30 @@ const WHOLE: f32 = 16.0;
 /// The one read of [`MinifiedReads::Once`].
 const READ: [(f32, f32, f32); 1] = [(0.0, 0.0, WHOLE)];
 
+/// How far a bilinear graph's levels lag behind the one of a texel's size.
+const BILINEAR_BIAS: f32 = 1.5;
+/// How much steeper than a straight blend it goes from level to level.
+const BILINEAR_STEEPNESS: f32 = 1.5;
+
+/// How a minified graph's render is read under the measured rules.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum GraphReads {
+    /// Prefiltered, as [`Minify::new`] has it.
+    Filtered(MinifiedReads),
+    /// Set to bilinear filtering, as [`Minify::bilinear`] has it.
+    Bilinear,
+}
+
+impl GraphReads {
+    /// The reads of a texel that spans `sides` (image units) of a render of `size` pixels.
+    pub fn minify(self, sides: [Vec2; 2], size: Vec2) -> Minify {
+        match self {
+            GraphReads::Filtered(reads) => Minify::new(reads, sides, size),
+            GraphReads::Bilinear => Minify::bilinear(sides, size),
+        }
+    }
+}
+
 /// A texel's reads of an image: a tent of nine a third of the texel apart, each from the mip levels around a third of
 /// the texel's shorter side. Between one and two image pixels per texel it fades in over the single read of the full image.
 ///
@@ -49,6 +73,19 @@ impl Minify {
         // the original goes from level to level steeper than a straight blend
         let lean = between * between * between * (between * (between * 6.0 - 15.0) + 10.0);
         Minify { step: [across / 3.0, down / 3.0], level: detail as usize, lean, share: (span - 1.0).min(1.0), reads: &READS }
+    }
+
+    /// The one read, as stored, of a graph set to bilinear filtering and tiled over the UVs.
+    ///
+    /// Measured on the stored results of public samples, on sets of the graph's own size: 3 image pixels per texel read
+    /// the image, 5 the first level below it, 4 the mean of both (free weights per pixel give exactly that), 32 the mean
+    /// of the third and fourth, and 14 the second with nearly a quarter of the third. Only a tiling of 15 x 2 tells the sides
+    /// apart: it fits their mean, not the longer, the shorter or the geometric mean.
+    pub fn bilinear([across, down]: [Vec2; 2], size: Vec2) -> Minify {
+        let span = ((across * size).length() + (down * size).length()) / 2.0;
+        let detail = if span.is_finite() && span > 1.0 { (span.log2() - BILINEAR_BIAS).max(0.0) } else { 0.0 };
+        let lean = ((detail.fract() - 0.5) * BILINEAR_STEEPNESS + 0.5).clamp(0.0, 1.0);
+        Minify { step: [Vec2::ZERO; 2], level: detail as usize, lean, share: 1.0, reads: &READ }
     }
 
     /// Whether any read takes a level below the image itself.
@@ -154,6 +191,22 @@ mod tests {
         });
         assert_eq!(*reads.borrow(), [(Vec2::splat(0.25), 2), (Vec2::splat(0.25), 3)]);
         assert!(minify.reads_mips() && (minify.lean - (30f32.sqrt().log2() - 2.0)).abs() < 1e-5);
+    }
+
+    #[test]
+    fn a_bilinear_graph_lags_behind_the_texels_size() {
+        let level = |across: f32, down: f32| {
+            let sides = [Vec2::new(across / 1024.0, 0.0), Vec2::new(0.0, down / 1024.0)];
+            let minify = Minify::bilinear(sides, Vec2::splat(1024.0));
+            minify.level as f32 + minify.lean
+        };
+
+        assert_eq!([0.0, 0.5, 1.0, 3.0, f32::NAN, f32::INFINITY].map(|span| level(span, span)), [0.0; 6]);
+        assert!((level(4.0, 4.0) - 0.5).abs() < 1e-4 && (level(32.0, 32.0) - 3.5).abs() < 1e-4);
+        assert!((level(5.0, 5.0) - 1.0).abs() < 0.03, "{}", level(5.0, 5.0));
+        assert!((2.1..2.3).contains(&level(14.0, 14.0)), "{}", level(14.0, 14.0));
+        // the mean of the sides, turned or not
+        assert!((level(15.0, 2.0) - level(8.5, 8.5)).abs() < 1e-4 && (level(2.0, 15.0) - level(8.5, 8.5)).abs() < 1e-4);
     }
 
     #[test]

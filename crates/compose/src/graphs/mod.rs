@@ -31,7 +31,7 @@ use std::sync::{Arc, LazyLock, Mutex, OnceLock, PoisonError, Weak};
 
 use rayon::prelude::*;
 
-use texturecraft_core::{BakedMap, Channel, ChannelKind, GraphInput, GraphRef, LayerId, MAX_GRAPH_NESTING, MinifiedReads, StableHash};
+use texturecraft_core::{BakedMap, Channel, ChannelKind, GraphInput, GraphRef, LayerId, MAX_GRAPH_NESTING, StableHash};
 use texturecraft_geom::glam::Vec2;
 pub use texturecraft_graph::context::Cancel;
 use texturecraft_graph::context::{EvalContext, Files};
@@ -41,7 +41,7 @@ use texturecraft_graph::rayon::ThreadPool;
 pub use texturecraft_graph::tex::Tex;
 use texturecraft_texel::{TILE, TileImage, from_u16, linear_to_srgb, srgb_to_linear, to_u16};
 
-use crate::minify::{Minify, pixel_pair};
+use crate::minify::{GraphReads, pixel_pair};
 use crate::store::{BakedMaps, ImageRes, ImageStore, Texels};
 use cook_use::CookUse;
 pub use kept::KeptCooks;
@@ -149,9 +149,9 @@ impl Cooked {
     }
 
     /// Output `name` (`None`: the first) at `uv` as a texel spanning `across` and `down` (image units) reads it under the
-    /// measured rules ([`Minify`]), repeating along the axes `wrap` names as [`Cooked::sample_wrapped`]. `light`: the
+    /// measured rules ([`GraphReads`]), repeating along the axes `wrap` names as [`Cooked::sample_wrapped`]. `light`: the
     /// output is sRGB colour, read and returned in linear light.
-    pub fn sample_minified(&self, name: Option<&str>, uv: Vec2, sides: [Vec2; 2], wrap: [bool; 2], light: bool, reads: MinifiedReads) -> Option<[f32; 4]> {
+    pub fn sample_minified(&self, name: Option<&str>, uv: Vec2, sides: [Vec2; 2], wrap: [bool; 2], light: bool, reads: GraphReads) -> Option<[f32; 4]> {
         if !uv.is_finite() || !(wrap[0] || (0.0..=1.0).contains(&uv.x)) || !(wrap[1] || (0.0..=1.0).contains(&uv.y)) {
             return None;
         }
@@ -159,7 +159,7 @@ impl Cooked {
             Some(n) => self.outputs.get_key_value(n)?,
             None => self.outputs.iter().next()?,
         };
-        let minify = Minify::new(reads, sides, Vec2::new(image.width() as f32, image.height() as f32));
+        let minify = reads.minify(sides, Vec2::new(image.width() as f32, image.height() as f32));
         let mut spare = Vec::new();
         let levels = match (minify.reads_mips(), light) {
             (false, _) => &[],

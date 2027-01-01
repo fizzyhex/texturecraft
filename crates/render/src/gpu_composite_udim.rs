@@ -1496,6 +1496,75 @@ mod tests {
         }
     }
 
+    /// A bilinear graph tiled over the UVs takes its mip levels from its tile's own resolution: the GPU matches the CPU on
+    /// even UV tiles and leaves uneven ones to it.
+    #[test]
+    fn a_minified_bilinear_graph_declines_uneven_uv_tiles() {
+        use texturecraft_compose::GraphStore;
+        use texturecraft_compose::eval::prepare_texture_set_graphs;
+        use texturecraft_core::{AoMixing, CompositeRules, GraphRef, HeightNormal};
+
+        let Some(mut gpu) = headless() else { return };
+        let channels = [Channel::BaseColor];
+        let mut graphs = GraphStore::default();
+        let mut graph =
+            GraphRef::new(graphs.add_text("format 3\nsize 64\nnode 1 pixel_processor expr=\"step(0.5,fract(u*16+v*8))\"\noutput out 1\n"), "stripes");
+        graph.unfiltered = true;
+        let (pixels, baked, images) = (PixelStore::default(), BakedMaps::default(), ImageStore::default());
+
+        for scaled in [true, false] {
+            let (mut project, mesh) = atlas(scaled, &channels);
+            project.rules = CompositeRules::measured(HeightNormal::Backward);
+            let fill = Fill {
+                sources: BTreeMap::from([(Channel::BaseColor, Source::Graph(Box::new(graph.clone())))]),
+                projection: Projection::Uv { scale: [4.2 * BLOCK as f32 / 64.0; 2], rotation: 0.0, offset: [0.1, 0.2] },
+                ..Default::default()
+            };
+            let id = project.alloc_id();
+            project.insert_layer(0, Layer::new(id, "Graph", LayerKind::Fill(fill), &channels), None, false).unwrap();
+            let set = &project.texture_sets[0];
+            let (width, height) = set.size();
+            let gbuf = Arc::new(UvGBuffer::new(&mesh, 0, width, height).unwrap());
+            let inputs = Inputs {
+                project: &project,
+                ts: 0,
+                mesh: &mesh,
+                gbuf: &gbuf,
+                pixels: &pixels,
+                baked: &baked,
+                block_scales: set.block_scales(),
+                preview: None,
+                images: &images,
+                graphs: &graphs,
+                bounds: mesh.bounds(),
+            };
+            prepare_texture_set_graphs(&inputs);
+            let program = CompositeProgram::try_compile_inputs(&inputs, None);
+            if scaled {
+                assert!(program.is_err_and(|reason| reason.contains("different sizes")));
+                continue;
+            }
+
+            let mut program = program.unwrap();
+            program.set_surface_inputs(&mesh, &gbuf, Some(&baked)).unwrap();
+            gpu.renderer.set_texture_sets(&gpu.device, &gpu.queue, &[((width, height), 0)], 1);
+            gpu.renderer.composite_on_gpu(&gpu.device, &gpu.queue, 0, &program).unwrap();
+            let (_, _, actual) = Readback::blocking(&gpu.device, &gpu.queue, gpu.renderer.display_textures()[0][DisplayKind::BaseColor as usize]).unwrap();
+
+            let tiles: Vec<(u32, u32)> = (0..height / TILE).flat_map(|ty| (0..width / TILE).map(move |tx| (tx, ty))).collect();
+            let mut cpu = Composite { block_scales: set.block_scales(), ..Composite::with_size(&channels, width, height) };
+            composite_tiles(&inputs, &mut cpu, &tiles);
+            for &(tx, ty) in &tiles {
+                let tile = tile_bytes(&cpu, &baked, AoMixing::Multiply, DisplayKind::BaseColor, tx, ty);
+                for (y, row) in tile.as_chunks::<{ TILE as usize * 4 }>().0.iter().enumerate() {
+                    let start = ((ty * TILE + y as u32) * width + tx * TILE) as usize * 4;
+                    let worst = actual[start..start + row.len()].iter().zip(row).map(|(gpu, cpu)| gpu.abs_diff(*cpu)).max();
+                    assert!(worst.is_some_and(|worst| worst <= 2), "tile {tx}, {ty} row {y}: {worst:?}");
+                }
+            }
+        }
+    }
+
     /// A graph laid on a UV tile set, in a fill or a mask, shows whole on each tile, the same as on the CPU: one reading the
     /// mesh (a baked map here) from the tiles' cooks laid in the atlas, any other from its one render.
     #[test]

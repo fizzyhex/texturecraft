@@ -44,6 +44,7 @@ use crate::graphs::{self, Cooked, Given, GraphStore, GraphUse, RenderEnv, TileCo
 use crate::held_fields::HeldFields;
 use crate::mask_gray::MaskGray;
 use crate::micro_detail::AnchorHeights;
+use crate::minify::GraphReads;
 use crate::pattern::{Coords, image_samples_with_rules, mesh_frame, pattern_pixels, placement, procedural_in, world_noise};
 use crate::pattern_context::PatternContext;
 use crate::placed::{self, Taps};
@@ -371,6 +372,14 @@ fn square(side: f32) -> [Vec2; 2] {
 /// Whether `projection` lays an image on 1:1: each texel reads its own texel of an image as large as the working atlas.
 pub fn laid_one_to_one(projection: &Projection) -> bool {
     matches!(projection, Projection::Uv { scale, rotation, offset } if *scale == [1.0, 1.0] && *rotation == 0.0 && *offset == [0.0, 0.0])
+}
+
+/// Whether `graph`, set to bilinear filtering, is read on its mip levels where `projection` minifies it
+/// ([`GraphReads::Bilinear`]). Measured on graphs tiled over the UVs in documents of the current rules; any other reads
+/// the full render.
+pub fn reads_bilinear_levels(minified: MinifiedReads, graph: &GraphRef, projection: &Projection) -> bool {
+    let tiled = matches!(projection, Projection::Uv { .. }) && !laid_one_to_one(projection);
+    graph.unfiltered && minified == MinifiedReads::Nine && tiled
 }
 
 /// Whether graph `g`, laid on through `projection` on a set of `tiles` UV tiles, is cooked tile by tile (see
@@ -5228,9 +5237,15 @@ impl<'a, 'b> Texel<'a, 'b> {
         (!reads.is_native()).then_some(reads)
     }
 
-    /// [`Self::measured_reads`] of `graph` laid through `projection`: only resampled and not set to one read per texel.
-    fn minified(&self, graph: &GraphRef, projection: &Projection) -> Option<MinifiedReads> {
-        self.measured_reads().filter(|_| !graph.unfiltered && !laid_one_to_one(projection))
+    /// [`Self::measured_reads`] of `graph` laid through `projection`: only resampled, and set to bilinear filtering only
+    /// where [`reads_bilinear_levels`].
+    fn minified(&self, graph: &GraphRef, projection: &Projection) -> Option<GraphReads> {
+        let reads = self.measured_reads()?;
+        if graph.unfiltered {
+            return reads_bilinear_levels(reads, graph, projection).then_some(GraphReads::Bilinear);
+        }
+
+        (!laid_one_to_one(projection)).then_some(GraphReads::Filtered(reads))
     }
 
     /// `output` of `graph` laid through `projection`, read as a channel of `kind`.
@@ -5243,7 +5258,7 @@ impl<'a, 'b> Texel<'a, 'b> {
         kind: ChannelKind,
     ) -> Option<[f32; 3]> {
         let linear = cooked.is_some_and(|cook| cook.is_linear(output));
-        let light = kind == ChannelKind::Color && !linear && self.minified(graph, projection).is_some();
+        let light = kind == ChannelKind::Color && !linear && matches!(self.minified(graph, projection), Some(GraphReads::Filtered(_)));
         let value = self.graph_sample(cooked, graph, output, projection, light)?;
         let value = graphs::graph_to_channel(kind, value, linear || light);
         let turn = self.inp.project.rules.fill_normals.turn(projection).filter(|_| kind == ChannelKind::NormalMap);
@@ -5388,7 +5403,7 @@ impl<'a, 'b> Texel<'a, 'b> {
         let reads = self.measured_reads().filter(|_| !unfiltered);
         Some(self.placed_read(p, |tap| {
             if let Some(reads) = reads {
-                return cooked.sample_minified(output, tap.uv, tap.sides, wrap, light, reads);
+                return cooked.sample_minified(output, tap.uv, tap.sides, wrap, light, GraphReads::Filtered(reads));
             }
             let footprint = if unfiltered { 0.0 } else { tap.footprint };
             cooked.sample_wrapped(output, tap.uv.x, tap.uv.y, footprint, wrap)
@@ -8958,6 +8973,47 @@ mod tests {
         assert!((filtered - 0.5).abs() < 0.02, "a texel spanning the whole image reads its mean: {filtered}");
         let unfiltered = roughness(true);
         assert!(unfiltered < 0.02, "bilinear at the texel's centre: {unfiltered}");
+    }
+
+    #[test]
+    fn measured_rules_read_minified_bilinear_graph_fills_on_their_lagging_levels() {
+        const SIDE: f32 = 64.0;
+        let mut graphs = GraphStore::default();
+        // black and white stripes `width` pixels wide, a texel `span` pixels wide reading at pixel `at`
+        let mut read = |rules: CompositeRules, channel: Channel, span: f32, (width, at): (f32, f32)| {
+            let stripes = SIDE / (2.0 * width);
+            let key = graphs.add_text(&format!("format 3\nsize 64\nnode 1 pixel_processor expr=\"step(0.5,fract(u*{stripes}))\"\noutput out 1\n"));
+            let mut f = fixture();
+            f.project.rules = rules;
+            let id = fill_layer(&mut f.project, [0.0; 3], 0.0);
+            let mut graph = GraphRef::new(key, "stripes");
+            graph.unfiltered = true;
+            if let Some(LayerKind::Fill(fill)) = f.project.layers.get_mut(&id).map(|l| &mut l.kind) {
+                fill.sources.insert(channel, Source::Graph(Box::new(graph)));
+                fill.projection = Projection::Uv { scale: [span; 2], rotation: 0.0, offset: [(at - 10.5 * span) / SIDE, 0.0] };
+            }
+            run_with(&f, &graphs).value(channel, 10, 10)[0]
+        };
+        let measured = CompositeRules::measured(HeightNormal::Native);
+        // the middle of a white stripe: white down to the level whose pixels are as wide, gray on the next
+        let (thin, wide, widest) = ((1.0, 1.5), (2.0, 3.0), (4.0, 6.0));
+
+        let three = read(measured, Channel::Roughness, 3.0, thin);
+        assert!(three > 0.99, "the image itself: {three}");
+        let four = read(measured, Channel::Roughness, 4.0, thin);
+        assert!((four - 0.75).abs() < 0.01, "halfway to the first level: {four}");
+        let five = [thin, wide].map(|stripe| read(measured, Channel::Roughness, 5.0, stripe));
+        assert!((five[0] - 0.5).abs() < 0.02 && five[1] > 0.98, "the first level: {five:?}");
+        let fourteen = [wide, widest].map(|stripe| read(measured, Channel::Roughness, 14.0, stripe));
+        assert!((fourteen[0] - 0.5).abs() < 0.02 && (0.85..0.95).contains(&fourteen[1]), "mostly the second level: {fourteen:?}");
+
+        let color = read(measured, Channel::BaseColor, 5.0, thin);
+        assert!((color - texturecraft_texel::srgb_to_linear(0.5)).abs() < 0.02, "averaged as stored: {color}");
+
+        let old_document = CompositeRules { minified: MinifiedReads::Once, ..measured };
+        for rules in [CompositeRules::default(), old_document] {
+            assert!(read(rules, Channel::Roughness, 5.0, thin) > 0.99, "the image itself");
+        }
     }
 
     #[test]
