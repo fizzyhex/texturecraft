@@ -20,7 +20,7 @@ use texturecraft_import_reader::model::{
     ProjectMask, ProjectSource,
 };
 
-use super::content::{LEVELS_LEFT_OUT, is_dangling, levels, reference, reference_levels, replay_status};
+use super::content::{LEVELS_LEFT_OUT, anchor_read, levels, reference, reference_levels, replay_status};
 use super::{Anchors, Ids, SetInput, effect, projection};
 use crate::blend::ResolvedBlend;
 use crate::graph_uses::{self, GraphUse};
@@ -487,7 +487,7 @@ impl<'a, 'i> MaskBuilder<'a, 'i> {
                 }
                 self.graph_use(&fill.header, g, on);
             }
-            ProjectSource::Reference(r) if is_dangling(r) => {
+            ProjectSource::Reference(r) if anchor_read(self.anchors, r).is_none() => {
                 // changes nothing, as if hidden
                 self.placeholder(Some(&fill.header), "reference (no anchor)", "the reference reads no anchor", false, Status::Exact);
             }

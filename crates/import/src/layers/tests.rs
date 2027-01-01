@@ -300,12 +300,30 @@ fn references_read_the_anchor_effect_by_its_id() {
     let m = by_name(&stack, "Reader").mask.as_ref().unwrap();
     assert!(matches!(&m.effects[0].kind, EffectKind::Fill { source: Source::Anchor { anchor, channel: Channel::Height, .. }, .. } if *anchor == anchor_id));
     assert!(stack.verdict.all_exact(), "{:?}", stack.verdict);
-    // a missing anchor is not computable
-    let mut lost = layer(6, "Lost", ProjectLayerKind::Fill, vec![fill(7, ROUGH, vec![uniform(ROUGH, [1.0; 3])], vec![])]);
-    lost.mask =
-        Some(ProjectMask { enabled: true, initial: MaskInitial::White, effects: vec![fill(8, 0, vec![ProjectSource::Reference(reference(Some(5)))], vec![])] });
-    let stack = build(vec![lost]);
-    assert_eq!(by_name(&stack, "Lost").lock.as_ref().unwrap().keys(), ["feature:missing-anchor"]);
+}
+
+#[test]
+fn a_reference_to_an_anchor_the_set_does_not_hold_changes_nothing() {
+    // a layer whose anchors were given new ids while its references kept the old ones
+    let lost = || ProjectSource::Reference(reference(Some(5)));
+    let mut reader =
+        layer(1, "Reader", ProjectLayerKind::Fill, vec![fill(2, ROUGH, vec![uniform(ROUGH, [1.0; 3])], vec![]), fill(3, HEIGHT, vec![lost()], vec![])]);
+    reader.mask = Some(ProjectMask {
+        enabled: true,
+        initial: MaskInitial::Black,
+        effects: vec![
+            fill(4, 0, vec![uniform(0, [0.5; 3])], vec![]),
+            ProjectEffect::Anchor(EffectHeader { uid: Some(99), enabled: true, ..EffectHeader::default() }),
+            fill(6, 0, vec![lost()], vec![]),
+        ],
+    });
+
+    let stack = build(vec![reader]);
+
+    let reader = by_name(&stack, "Reader");
+    assert!(reader.visible && reader.lock.is_none(), "{:?}", reader.lock);
+    let drawing: Vec<_> = reader.mask.as_ref().unwrap().effects.iter().filter(|e| e.visible && !matches!(e.kind, EffectKind::Anchor)).collect();
+    assert!(matches!(drawing[..], [e] if matches!(e.kind, EffectKind::Fill { source: Source::Uniform(_), .. })), "{drawing:?}");
 }
 
 #[test]
