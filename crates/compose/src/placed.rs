@@ -306,13 +306,14 @@ pub fn taps(p: &PlacedProjection, bounds: (Vec3, Vec3), pt: &Point) -> Taps {
         }
         PlacedMode::Cylindrical { facing, coverage, hide_caps } => {
             let angle_range = if coverage.is_finite() { coverage.clamp(1e-3, 360.0) } else { 360.0 }.to_radians();
-            let angle = l.x.atan2(l.z);
+            // the turn from −x, where the image and the covered part start
+            let angle = (l.x.atan2(l.z) + std::f32::consts::FRAC_PI_2).rem_euclid(std::f32::consts::TAU);
             let r = (l.x * l.x + l.z * l.z).sqrt();
             let radial_cos = if n != Vec3::ZERO && r > 1e-9 { (n.x * l.x + n.z * l.z) / r } else { 1.0 };
-            let inside = angle.abs() <= 0.5 * angle_range + 1e-6;
+            let inside = angle <= angle_range + 1e-6;
             let cap = *hide_caps && n.y.abs() > CAP_COS;
             let cover = if inside && !cap { vol.clip_coverage(l) * facing_falloff(facing, radial_cos) } else { 0.0 };
-            let coords = Vec2::new(0.5 + angle / angle_range, 0.5 - l.y);
+            let coords = Vec2::new(angle / angle_range, 0.5 - l.y);
             // a step's share of the turn and of the height, each by its own axis of the volume
             let per_turn = 1.0 / (angle_range * (r * r).max(1e-6));
             let unrolled = |v: Vec3| Vec2::new((v.x * l.z - v.z * l.x) * per_turn, -v.y);
@@ -468,6 +469,27 @@ mod tests {
         let s = PlacedProjection { mode: PlacedMode::Spherical, ..p };
         let top = taps(&s, b, &at(Vec3::new(0.0, 0.4, 0.0), Vec3::Y));
         assert!(top.taps[0].uv.y.abs() < 1e-5, "{:?}", top.taps[0]);
+    }
+
+    #[test]
+    fn a_cylinder_starts_its_image_and_its_covered_part_at_minus_x() {
+        let bounds = (Vec3::splat(-0.5), Vec3::splat(0.5));
+        for coverage in [90.0f32, 180.0, 270.0, 360.0] {
+            let p = PlacedProjection {
+                mode: PlacedMode::Cylindrical { facing: FacingFalloff::default(), coverage, hide_caps: false },
+                volume: Volume::default(),
+                image: ImagePlacement::default(),
+                repeat: Repeat::Both,
+            };
+            // degrees from −x through +z
+            for turn in [1.0f32, 45.0, 89.0, 91.0, 179.0, 181.0, 269.0, 271.0, 359.0] {
+                let (sin, cos) = turn.to_radians().sin_cos();
+                let out = Vec3::new(-cos, 0.0, sin);
+                let t = taps(&p, bounds, &at(out * 0.4, out));
+                assert_eq!(t.coverage, f32::from(turn < coverage), "{turn} of {coverage}");
+                assert!(turn > coverage || (t.taps[0].uv.x - turn / coverage).abs() < 1e-5, "{turn} of {coverage}: {:?}", t.taps[0]);
+            }
+        }
     }
 
     #[test]

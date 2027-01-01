@@ -47,8 +47,8 @@ pub enum PlacedMode {
     },
     /// Longitude from local +z towards +x across the image, latitude down from the top at +y.
     Spherical,
-    /// Around the local y axis: the angle from +z across `coverage` degrees of the image, `½ − y` down; a facing falloff
-    /// on the radial direction, caps (faces along the axis) optionally hidden.
+    /// Around the local y axis: the angle from −x through +z across `coverage` degrees of the image, `½ − y` down; a
+    /// facing falloff on the radial direction, caps (faces along the axis) optionally hidden.
     Cylindrical {
         #[serde(default)]
         facing: FacingFalloff,
