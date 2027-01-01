@@ -3283,6 +3283,7 @@ fn graph_region(
                 let linear = cooked.is_linear(output);
                 let alpha_plane = graph.output_alphas.get(&c).and_then(|a| cooked.output(Some(a)));
                 let cover_rule = Cover::of(graph, c, output.or_else(|| cooked.outputs.keys().next().map(String::as_str)));
+                let replaces = blend.mode == BlendMode::Replace && inp.project.rules.blend.is_measured();
                 for i in 0..n {
                     if cover.get(i).copied().unwrap_or(0.0) <= 0.0 {
                         continue;
@@ -3298,8 +3299,13 @@ fn graph_region(
                         Cover::Below => cov,
                     };
                     let p = graphs::graph_to_channel(c.kind(), g, linear);
-                    let (v, nc) = over_comps(c.components(), inp.project.rules.blend, stores_unit(inp, c), blend.mode, v_in, cov, p, a * opacity);
-                    let nc = if cover_rule == Cover::Filtered { cov + (g[3].clamp(0.0, 1.0) - cov) * opacity } else { nc };
+                    let (v, nc) = if replaces {
+                        let own = if cover_rule == Cover::Filtered { g[3].clamp(0.0, 1.0) } else { a };
+                        replace_by((v_in, cov), (p, own), opacity)
+                    } else {
+                        let (v, nc) = over_comps(c.components(), inp.project.rules.blend, stores_unit(inp, c), blend.mode, v_in, cov, p, a * opacity);
+                        (v, if cover_rule == Cover::Filtered { cov + (g[3].clamp(0.0, 1.0) - cov) * opacity } else { nc })
+                    };
                     if let Some(px) = data.get_mut(i * 4..i * 4 + 4) {
                         px.copy_from_slice(&[v[0] * nc, v[1] * nc, v[2] * nc, nc]);
                     }
@@ -4613,6 +4619,13 @@ fn over_comps(comps: usize, rules: BlendRules, unit: bool, mode: BlendMode, v: [
     }
     let nc = a + cov * (1.0 - a);
     (mix3(v, b, a / nc.max(1e-5)), nc)
+}
+
+/// A filter's result taking the content's place under the measured rules: the premultiplied value and the coverage go to
+/// its own by `strength`, as [`mix_over`] replaces between layers. Each side is a straight value and its coverage.
+fn replace_by((v, cov): ([f32; 3], f32), (p, own): ([f32; 3], f32), strength: f32) -> ([f32; 3], f32) {
+    let nc = cov + (own - cov) * strength;
+    (mix3(v, p, own * strength / nc.max(1e-5)), nc)
 }
 
 /// Whether a fill placed by `proj` repeats past its tile both ways, so no texel falls outside it (tri-planar never ends)
@@ -8743,6 +8756,50 @@ mod tests {
         signed.compact();
         assert_eq!((signed.comps, signed.bytes()), (2, 8));
         assert_eq!(signed.get(0, 0), Some([-0.5, -0.5, -0.5, 1.0]));
+    }
+
+    #[test]
+    fn a_replacing_graph_filter_takes_the_contents_place_under_the_measured_rules() {
+        let mut graphs = GraphStore::default();
+        let text = "format 3\nsize 16\nnode 1 input idx=0\nnode 2 invert in=@1\nnode 3 color r=0.25 g=0.25 b=0.25\noutput out 2\noutput cover 3\n";
+        let key = graphs.add_text(text);
+        let shown = |rules: CompositeRules, mode: BlendMode, opacity: f32, own_cover: bool| {
+            let mut f = fixture();
+            f.project.rules = rules;
+            fill_layer(&mut f.project, [0.2; 3], 0.2);
+            let id = f.project.alloc_id();
+            f.project.insert_layer(0, Layer::new(id, "Soft", LayerKind::Paint, &[Channel::Roughness]), None, false).unwrap();
+            let soft = Fill { sources: BTreeMap::from([(Channel::Roughness, Source::Uniform([0.6; 3]))]), ..Fill::default() };
+            content_fx(&mut f, id, EffectKind::Material(soft));
+            let mut filter = GraphRef::new(key.clone(), "invert");
+            filter.inputs.insert(0, GraphInput::Stack { channel: None });
+            filter.outputs.insert(Channel::Roughness, "out".into());
+            if own_cover {
+                filter.output_alphas.insert(Channel::Roughness, "cover".into());
+            }
+            content_fx(&mut f, id, EffectKind::Graph { graph: filter, projection: Projection::default() });
+            let effects = &mut f.project.layer_mut(id).unwrap().content_effects;
+            effects[0].opacity = 0.4;
+            (effects[1].blend, effects[1].opacity) = (mode, opacity);
+            run_with(&f, &graphs).value(Channel::Roughness, 10, 10)[0]
+        };
+        let measured = CompositeRules::measured(HeightNormal::Native);
+
+        // 0.6 at coverage 0.4 over 0.2, inverted to 0.4 at the coverage below or at the filter's own 0.25
+        let content = 0.6 * 0.2 + 0.4 * 0.6;
+        for (own_cover, cover) in [(false, 0.4), (true, 0.25)] {
+            let replaced = (1.0 - cover) * 0.2 + cover * 0.4;
+            for opacity in [1.0, 0.5] {
+                let (value, expected) = (shown(measured, BlendMode::Replace, opacity, own_cover), content + (replaced - content) * opacity);
+                assert!((value - expected).abs() < 2e-3, "own coverage {own_cover}, opacity {opacity}: {value}, expected {expected}");
+            }
+        }
+
+        // laid over the content: as Normal, and under TextureCraft's own rules
+        let over = shown(measured, BlendMode::Normal, 1.0, false);
+        assert!((over - (0.36 * 0.2 + 0.6 * 0.4 * 0.6 + 0.4 * 0.4)).abs() < 2e-3, "{over}");
+        let native = CompositeRules::default();
+        assert_eq!(shown(native, BlendMode::Replace, 1.0, false), shown(native, BlendMode::Normal, 1.0, false));
     }
 
     #[test]

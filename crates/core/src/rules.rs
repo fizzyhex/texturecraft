@@ -59,6 +59,7 @@ pub enum BlendRules {
     ///   `t w (1 - a) + b a (1 - w) + f(b, t) w a` ([`mix_over`]), so over nothing it shows its own value whatever its
     ///   mode, and so does an effect over the content below it in its layer. A folder that does not pass through
     ///   composites its children on their own, from nothing, and lays the result over the stack below with its own mode.
+    /// - A graph filter set to Replace takes the content's place by its opacity, value and coverage, as a layer does.
     Measured,
 }
 

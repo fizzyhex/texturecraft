@@ -24,6 +24,12 @@ fn content_over(content: vec4<f32>, source: vec4<f32>, effect: Operation, channe
     return vec4(content.rgb + (blended - content.rgb) * amount, coverage);
 }
 
+// A graph filter's Replace under the measured rules (compose/src/eval.rs `replace_by`)
+fn content_replaced(content: vec4<f32>, source: vec4<f32>, strength: f32) -> vec4<f32> {
+    let coverage = mix(content.a, source.a, strength);
+    return vec4(mix(content.rgb, source.rgb, source.a * strength / max(coverage, 1e-5)), coverage);
+}
+
 // Whether layer_stack's next content step reads the layer's own base content
 var<private> content_base: bool = false;
 
@@ -133,12 +139,16 @@ fn content_apply(layer: Operation, texel: LayerTexel, count: u32, sampled: vec4<
             return;
         }
 
-        // A graph reading the stack can preserve the current layer coverage.
-        if effect.ids.y == IMAGE_SOURCE_OPCODE && is_graph_image(effect.ids.w) && effect.procedural.x == 1u {
+        // What a graph reading the stack covers (graph_operation in gpu_composite.rs), 0 for any other source
+        let graph_cover = select(0u, effect.procedural.x, effect.ids.y == IMAGE_SOURCE_OPCODE && is_graph_image(effect.ids.w));
+        if graph_cover == 1u {
             source.a = content.a;
         }
-        // One filtering the coverage too takes the content's place
-        if effect.ids.y == IMAGE_SOURCE_OPCODE && is_graph_image(effect.ids.w) && effect.procedural.x == 3u {
+        // Whole coverage (0) replaces the same way through content_over
+        if measured_blend && graph_cover != 0u && u32(effect.balance.z) == 2u {
+            content = content_replaced(content, source, effect.low.w);
+        } else if graph_cover == 3u {
+            // One filtering the coverage too takes the content's place
             let coverage = mix(content.a, source.a, effect.low.w);
             content = vec4(content_over(content, vec4(source.rgb, 1.0), effect, layer.ids.x).rgb, coverage);
         } else {

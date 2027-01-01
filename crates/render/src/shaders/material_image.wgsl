@@ -330,7 +330,7 @@ fn authored_image_sample(layer: Operation, uv: vec2<f32>, surface: Surface, with
         let projected = image_projection(source, uv, surface, select(placed_image_read(layer), 1u, read == 1u));
         if read == 0u {
             sampled = projected;
-            alpha = select(projected.a, select(1.0, projected.a, layer.procedural.x >= 2u), is_graph_image(layer.ids.w));
+            alpha = select(projected.a, select(1.0, projected.a, layer.procedural.x == 2u || layer.procedural.x == 3u), is_graph_image(layer.ids.w));
         } else {
             alpha = projected.r;
         }
