@@ -33,7 +33,7 @@ use texturecraft_import_reader::model::{
     ProjectSource, ReferenceSource,
 };
 
-use super::{Anchors, Ids, SetInput, effect, projection};
+use super::{AnchorInfo, Anchors, Ids, SetInput, effect, projection};
 use crate::blend::{Holder, ResolvedBlend};
 use crate::channels::bit_of;
 use crate::graph_uses::{self, GraphUse};
@@ -889,10 +889,10 @@ fn act_on_only(effect: &mut Effect, channels: &[Channel]) {
     effect.off_channels = Channel::ALL.into_iter().filter(|channel| !channels.contains(channel)).collect();
 }
 
-/// True if the reference points at no anchor: the file stores 0 once the anchor it read is gone; the original then
-/// renders as if nothing were connected.
-pub fn is_dangling(r: &ReferenceSource) -> bool {
-    r.anchor_uid.is_none_or(|u| u == 0)
+/// The anchor a reference reads; `None` when it points at none: the file stores 0 once the anchor it read is gone, or
+/// keeps the id of an anchor the set does not hold. The original then renders as if nothing were connected.
+pub fn anchor_read<'a>(anchors: &'a Anchors, r: &ReferenceSource) -> Option<&'a AnchorInfo> {
+    r.anchor_uid.filter(|&uid| uid != 0).and_then(|uid| anchors.get(&uid))
 }
 
 /// What a reference whose levels cannot be laid beside it is noted as.
@@ -906,12 +906,10 @@ pub fn reference_levels(r: &ReferenceSource) -> Option<(Levels, Status)> {
 
 /// A reference as an anchor source (shared by content and masks); its levels are the caller's ([`reference_levels`]).
 pub fn reference(anchors: &Anchors, r: &ReferenceSource, channel: Channel) -> Result<Option<(Source, Status)>, Status> {
-    if is_dangling(r) {
+    let Some(info) = anchor_read(anchors, r) else {
         return Ok(None);
-    }
-    let Some(info) = r.anchor_uid.and_then(|u| anchors.get(&u)) else {
-        return Err(Status::not_computable(Blocker::feature("missing-anchor", "reference to an anchor that is not in the set")));
     };
+
     if !info.status.is_computable() {
         let mut s = Status::Exact;
         for b in info.status.blockers() {

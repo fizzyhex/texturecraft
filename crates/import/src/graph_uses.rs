@@ -26,7 +26,7 @@ use texturecraft_import_reader::decompile::Decompiled;
 use texturecraft_import_reader::model::{ChannelMask, FilterEffect, Procedural, ProceduralSource, ProjectChannel, ProjectSource, ReferenceSource, TweakValue};
 
 use crate::graph_library::{GraphLibrary, LibraryGraph, baked_map_for, package_version, tweak_value};
-use crate::layers::content::{is_dangling, levels};
+use crate::layers::content::{anchor_read, levels};
 use crate::layers::{Anchors, SetInput};
 use crate::resources::{MeshMapAlias, mesh_map_alias};
 use crate::status::Status;
@@ -169,7 +169,7 @@ impl Cook<'_, '_> {
                     self.status.and(&Status::approximated("a graph input on an empty mesh map slot read as white"));
                     Some(GraphInput::Constant(EMPTY_MESH_MAP))
                 }
-                Some(ProjectSource::Reference(rs)) if !is_dangling(rs) => match reads.anchors && depth == 0 {
+                Some(ProjectSource::Reference(rs)) if anchor_read(self.anchors, rs).is_some() => match reads.anchors && depth == 0 {
                     true => self.anchor(rs),
                     false => {
                         self.block(Blocker::feature("graph-input-anchor", format!("\"{}\" reads an anchor in input {name}", p.name())));
@@ -236,10 +236,7 @@ impl Cook<'_, '_> {
     /// An anchor inside a mask gives the mask's grey there, whatever the channel (the compositor records it while it
     /// evaluates the mask).
     fn anchor(&mut self, r: &ReferenceSource) -> Option<GraphInput> {
-        let Some(info) = r.anchor_uid.and_then(|u| self.anchors.get(&u)) else {
-            self.block(Blocker::feature("missing-anchor", "graph input reads an anchor that is not in the set"));
-            return None;
-        };
+        let info = anchor_read(self.anchors, r)?;
         if !info.status.is_computable() {
             for b in info.status.blockers() {
                 self.status.and(&Status::not_computable(b.through("reads an anchor")));
@@ -787,6 +784,28 @@ mod tests {
         let EffectKind::Graph { graph: r, .. } = &g.effect else { panic!("a graph effect, not locked: {g:?}") };
         assert_eq!(r.inputs[&0], GraphInput::Anchor { anchor: LayerId(80), channel: Some(Channel::Height), levels: None });
         assert!(g.status.is_computable());
+    }
+
+    #[test]
+    fn a_graph_input_reading_an_anchor_the_set_does_not_hold_is_left_unconnected() {
+        let anchor = ReferenceSource {
+            uid: None,
+            channels: ChannelMask::default(),
+            anchor_uid: Some(5),
+            anchor_label: String::new(),
+            levels: None,
+            bindings: Vec::new(),
+            mode: 2,
+            alpha_matte: 0,
+        };
+        let mut p = procedural("mask_editor");
+        p.inputs = vec![input("mask", ProjectSource::Reference(anchor))];
+        let lib = library(vec![("mask_editor", graph("mask_editor", &["mask"], &["output"]))]);
+
+        let g = with(Some(&lib), |i, a| mask_generator(i, a, &source(p), Projection::default()));
+
+        let EffectKind::Graph { graph: r, .. } = &g.effect else { panic!("a graph effect, not locked: {g:?}") };
+        assert!(r.inputs.is_empty(), "{:?}", r.inputs);
     }
 
     #[test]
