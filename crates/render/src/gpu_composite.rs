@@ -910,7 +910,9 @@ fn graph_operation(
     if dynamic {
         // A graph that reads the stack lies on the texture as the stack does
         fill_projection::place_image(&Projection::default(), Sampling::SAVED_BEFORE, &mut op, inputs).ok_or(unsupported)?;
-        if owner.1.is_some() && alpha.is_none() {
+        if owner.1.is_some() && alpha.is_some() {
+            op.procedural[0] = 4; // use the graph's alpha output
+        } else if owner.1.is_some() {
             let normal_or_height = matches!(channel, ChannelKind::NormalMap | ChannelKind::Signed);
             op.procedural[0] = if graph.filters_coverage(channel, output) {
                 3 // take the content's place, the output's own alpha as the coverage
@@ -3996,6 +3998,103 @@ mod procedural_tests {
             let (_, _, actual_color) = Readback::blocking(&gpu.device, &gpu.queue, gpu.renderer.display_textures()[0][0]).unwrap();
             for (at, (gpu, cpu)) in actual.iter().chain(&actual_color).zip(expected.iter().chain(&color)).enumerate() {
                 assert!(gpu.abs_diff(*cpu) <= 2, "scaled graph {index} sample {at}: GPU {gpu}, CPU {cpu}");
+            }
+        }
+    }
+
+    /// A graph filter replacing soft content takes its place at each kind of coverage a filter has.
+    #[test]
+    fn a_replacing_graph_filter_over_soft_content_matches_the_cpu() {
+        use texturecraft_compose::{Composite, composite_tiles, eval::prepare_texture_set_graphs, tile_bytes};
+        use texturecraft_core::{CompositeRules, GraphInput, HeightNormal};
+
+        const SOFT: f32 = 0.4;
+        let mut gpu = Headless::for_required_tests();
+        let mesh = Arc::new(primitives::plane(1.0, 1));
+        let gbuf = Arc::new(UvGBuffer::new(&mesh, 0, TILE, TILE).unwrap());
+        let mut graphs = GraphStore::default();
+        let invert =
+            graphs.add_text("format 3\nsize 16\nnode 1 input idx=0\nnode 2 invert in=@1\nnode 3 color r=0.25 g=0.25 b=0.25\noutput result 2\noutput cover 3\n");
+        let quarter = graphs.add_text(concat!(
+            "format 3\nsize 64\nsubgraph fn1\nmeta kind \"function\"\nmeta float32 \"1\"\nnode 2 f_pos\n",
+            "node 3 f_sample_gray a=@2 slot=\"in\" filter=0\nnode 4 f_float v=0.25\nnode 5 f_mul a=@3 b=@4\nnode 1 f_out in=@5\nend\n",
+            "node 1 input idx=0 gray=1\nnode 2 pixel_processor fn=\"fn1\" in=@1\noutput result 2\n"
+        ));
+        let filter = |key: &String, channel: Channel| {
+            let mut graph = GraphRef::new(key.clone(), "Filter");
+            graph.inputs.insert(0, GraphInput::Stack { channel: None });
+            graph.outputs.insert(channel, "result".into());
+            graph
+        };
+        let below = filter(&invert, Channel::Roughness);
+        let mut alpha = below.clone();
+        alpha.output_alphas.insert(Channel::Roughness, "cover".into());
+        let mut output_alpha = filter(&invert, Channel::Height);
+        output_alpha.colour_outputs.insert("result".into());
+        let mut filtered = filter(&quarter, Channel::Height);
+        filtered.float_outputs.insert("result".into());
+
+        // the filter's value and coverage from 0.6 at SOFT
+        for (name, channel, graph, value, cover) in [
+            ("below", Channel::Roughness, below, 0.4, SOFT),
+            ("alpha", Channel::Roughness, alpha, 0.4, 0.25),
+            ("output alpha", Channel::Height, output_alpha, -0.6, SOFT),
+            ("filtered", Channel::Height, filtered, 0.15, SOFT * 0.25),
+        ] {
+            for opacity in [1.0, 0.5] {
+                let mut project = Project::new("Replaced soft content", "builtin:plane");
+                project.rules = CompositeRules::measured(HeightNormal::Backward);
+                project.texture_sets.push(TextureSet::new("Plane", 0, TILE));
+                let fill = |value: f32| Fill { sources: BTreeMap::from([(channel, Source::Uniform([value; 3]))]), ..Fill::default() };
+                let base = Layer::new(project.alloc_id(), "Base", LayerKind::Fill(fill(0.2)), &[channel]);
+                project.insert_layer(0, base, None, false).unwrap();
+                let mut layer = Layer::new(project.alloc_id(), "Soft", LayerKind::Paint, &[channel]);
+                let mut soft = Effect::new(project.alloc_id(), EffectKind::Material(fill(0.6)));
+                soft.opacity = SOFT;
+                let mut replacing = Effect::new(project.alloc_id(), EffectKind::Graph { graph: graph.clone(), projection: Projection::default() });
+                (replacing.blend, replacing.opacity) = (BlendMode::Replace, opacity);
+                layer.content_effects = vec![soft, replacing];
+                project.insert_layer(0, layer, None, false).unwrap();
+                let (pixels, baked, images) = (PixelStore::default(), BakedMaps::default(), ImageStore::default());
+                let inputs = Inputs {
+                    project: &project,
+                    ts: 0,
+                    mesh: &mesh,
+                    gbuf: &gbuf,
+                    pixels: &pixels,
+                    baked: &baked,
+                    block_scales: project.texture_sets[0].block_scales(),
+                    preview: None,
+                    images: &images,
+                    graphs: &graphs,
+                    bounds: mesh.bounds(),
+                };
+                prepare_texture_set_graphs(&inputs);
+                let mut program = CompositeProgram::try_compile_inputs(&inputs, None).unwrap();
+                program.set_surface_inputs(&mesh, &gbuf, Some(&baked)).unwrap();
+
+                let mut cpu = Composite::new(&[channel], TILE);
+                composite_tiles(&inputs, &mut cpu, &[(0, 0)]);
+                let (content, replaced) = (0.2 * (1.0 - SOFT) + 0.6 * SOFT, 0.2 * (1.0 - cover) + value * cover);
+                let (shown, expected) = (cpu.value(channel, 10, 10)[0], content + (replaced - content) * opacity);
+                assert!((shown - expected).abs() < 2e-3, "{name} at opacity {opacity}: CPU {shown}, expected {expected}");
+
+                let Some(gpu) = &mut gpu else { continue };
+                gpu.renderer.set_texture_sets(&gpu.device, &gpu.queue, &[((TILE, TILE), 0)], 1);
+                gpu.renderer.composite_on_gpu(&gpu.device, &gpu.queue, 0, &program).unwrap();
+                let display = if channel == Channel::Height { DisplayKind::Height } else { DisplayKind::Orm };
+                let bytes = tile_bytes(&cpu, &baked, texturecraft_core::AoMixing::Multiply, display, 0, 0);
+                let (_, _, actual) = Readback::blocking(&gpu.device, &gpu.queue, gpu.renderer.display_textures()[0][display as usize]).unwrap();
+                assert_eq!(actual.len(), bytes.len());
+                if display == DisplayKind::Height {
+                    for (gpu, cpu) in actual.as_chunks::<8>().0.iter().zip(bytes.as_chunks::<8>().0) {
+                        let [gpu, cpu] = [gpu, cpu].map(|texel| half::f16::from_le_bytes([texel[0], texel[1]]).to_f32());
+                        assert!((gpu - cpu).abs() <= 2e-3, "{name} at opacity {opacity}: GPU {gpu}, CPU {cpu}");
+                    }
+                } else {
+                    let worst = bytes.iter().zip(&actual).map(|(cpu, gpu)| cpu.abs_diff(*gpu)).max();
+                    assert!(worst.is_some_and(|difference| difference <= 1), "{name} at opacity {opacity}: {worst:?}");
+                }
             }
         }
     }
