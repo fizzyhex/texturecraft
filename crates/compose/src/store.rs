@@ -37,6 +37,14 @@ impl PixelStore {
         sized(self.masks.entry(id).or_insert_with(|| TileImage::new(size.0, size.1, 2)), size)
     }
 
+    /// These pixels for a reader that comes back ([`TileImage::shared`]): what it reads from the opened file stays here.
+    pub fn shared(&self) -> Self {
+        Self {
+            layers: self.layers.iter().map(|(key, image)| (*key, image.shared())).collect(),
+            masks: self.masks.iter().map(|(key, image)| (*key, image.shared())).collect(),
+        }
+    }
+
     /// Drop pixels of layers that no longer exist.
     pub fn retain(&mut self, alive: impl Fn(LayerId) -> bool) {
         self.layers.retain(|(id, _), _| alive(*id));

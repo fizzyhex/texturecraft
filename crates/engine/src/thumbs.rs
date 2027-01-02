@@ -62,7 +62,7 @@ fn changed_image_keys<'a, K: Eq + std::hash::Hash>(
     previous: &'a HashMap<K, texturecraft_texel::TileImage>,
     current: &'a HashMap<K, texturecraft_texel::TileImage>,
 ) -> impl Iterator<Item = &'a K> {
-    let modified = previous.iter().filter_map(|(key, image)| (current.get(key).is_none_or(|other| image.table_id() != other.table_id())).then_some(key));
+    let modified = previous.iter().filter_map(|(key, image)| (current.get(key).is_none_or(|other| !image.same_tiles(other))).then_some(key));
     modified.chain(current.keys().filter(|key| !previous.contains_key(key)))
 }
 
@@ -76,7 +76,8 @@ impl ThumbSnapshot {
             ts,
             mesh_id: s.mesh_id,
             project: s.doc.project.clone(),
-            pixels: s.doc.pixels.clone(),
+            // A layer the composite does not show is read here alone, once for every snapshot
+            pixels: s.doc.pixels.shared(),
             baked: s.doc.baked.get(&ts).cloned().unwrap_or_default(),
             images: s.images.clone(),
             mesh: s.mesh.clone(),
@@ -569,6 +570,41 @@ mod tests {
         snapshots.refresh(&session, 2.0, None);
 
         assert_eq!(snapshots.revision(lower), lower_before);
+    }
+
+    /// A layer read from the opened file by its picture alone (a hidden one) is read once, and keeps its picture after a
+    /// stroke on another layer
+    #[test]
+    fn strokes_read_an_opened_files_hidden_layer_once() {
+        use std::sync::atomic::AtomicUsize;
+        use texturecraft_texel::{TILE_AREA, TileImage};
+
+        let mut session = test_session().unwrap();
+        let hidden = session.selected_layer().unwrap();
+        let size = session.doc.project.texture_sets[0].resolution;
+        let reads = Arc::new(AtomicUsize::new(0));
+        let counter = reads.clone();
+        let tiles = size.div_ceil(texturecraft_texel::TILE).pow(2) as usize;
+        let read = move || {
+            counter.fetch_add(1, Ordering::Relaxed);
+            Some((0..tiles).map(|_| Some(Arc::new(vec![u16::MAX; TILE_AREA * 4]))).collect())
+        };
+        session.doc.pixels.layers.insert((hidden, Channel::BaseColor), TileImage::lazy(size, size, 4, tiles, Arc::new(read)));
+        session.doc.project.layers.get_mut(&hidden).unwrap().visible = false;
+        crate::execute(&mut session, "layer.add.paint", &serde_json::Value::Null).unwrap();
+        let target = ThumbTarget::Content { layer: hidden, channel: Channel::BaseColor };
+        let mut snapshots = ThumbSnapshots::default();
+        snapshots.refresh(&session, 0.0, None);
+        let revision = snapshots.revision(target);
+        let first = snapshots.current().unwrap().0.render(target).unwrap();
+
+        session.begin_stroke_uv([0.5, 0.5].into(), 1.0).unwrap();
+        session.end_stroke().unwrap();
+        snapshots.refresh(&session, 1.0, None);
+
+        assert_eq!(snapshots.revision(target), revision);
+        assert_eq!(snapshots.current().unwrap().0.render(target).unwrap(), first);
+        assert_eq!(reads.load(Ordering::Relaxed), 1);
     }
 
     #[test]
