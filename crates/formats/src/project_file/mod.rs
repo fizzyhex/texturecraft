@@ -485,10 +485,12 @@ fn graph_entries<'a>(
         if !texturecraft_core::is_key(&key) {
             continue;
         }
-        let Some(outline) = graphs.cook_outline(&key) else { continue };
+        // One in memory is held from here on: an edit during the save may make the document let go of it
+        let held = graphs.resident_cook(&key);
+        let Some(outline) = held.as_deref().map(texturecraft_compose::graphs::spill::CookOutline::of).or_else(|| graphs.cook_outline(&key)) else { continue };
         let mut entry = CookEntry { linear: outline.linear.iter().cloned().collect(), ..CookEntry::default() };
         // the cook read once for all its outputs, and let go when the last is written
-        let shared: Arc<std::sync::Mutex<(Option<Arc<Cooked>>, usize)>> = Arc::new(std::sync::Mutex::new((None, outline.outputs.len())));
+        let shared: Arc<std::sync::Mutex<(Option<Arc<Cooked>>, usize)>> = Arc::new(std::sync::Mutex::new((held, outline.outputs.len())));
         for (output, (comps, allocated)) in &outline.outputs {
             let name = output_entry(&key, output);
             let weight = (allocated * (TILE_AREA * comps * 2 + 8)) as u64;

@@ -8991,6 +8991,75 @@ mod tests {
     }
 
     #[test]
+    fn cooks_edits_replaced_are_kept_up_to_a_limit_and_undone_to_the_same_pixels() {
+        let mut p = Prepared::new();
+        let pass = p.prepare();
+        p.live.accept_resize(&pass.store, 0);
+        let in_use = p.live.held_bytes();
+        let limit = 2 * in_use;
+
+        // Two cooks, each a whole texture, go out of use with every stroke below both filters
+        let mut states = vec![p.f.pixels.clone()];
+        let mut held = Vec::new();
+        for stroke in 0..12u16 {
+            dab(&mut p.f, p.paint[0], 4 + u32::from(stroke) * 3, [0.05 * f32::from(stroke), 0.5, 1.0]);
+            states.push(p.f.pixels.clone());
+            let pass = p.prepare();
+            p.live.accept_resize(&pass.store, 0);
+            p.live.release_replaced(limit);
+            assert!(p.live.uses().values().all(|key| p.live.resident_cook(key).is_some()), "stroke {stroke}: what is shown stays");
+            assert_eq!(p.live.replaced_bytes(), p.live.held_bytes() - in_use, "what is kept counts in the caches");
+            held.push(p.live.held_bytes());
+        }
+        assert!(held[0] < held[1]);
+        assert!(held[2..].iter().all(|bytes| *bytes == in_use + limit), "{held:?}");
+
+        // One step back is still held; further back is rendered again, and forward too
+        for (state, renders, what) in [(11, 0, "undo"), (0, 2, "undo past the limit"), (12, 0, "redo"), (3, 2, "undo past it again")] {
+            p.f.pixels = states[state].clone();
+            let pass = p.prepare();
+            assert_eq!(pass.store.renders(), renders, "{what}");
+            p.assert_as_uncached(&pass, what);
+            p.live.accept_resize(&pass.store, 0);
+            p.live.release_replaced(limit);
+            p.assert_as_uncached(&Pass { store: p.live.clone(), reused: 0 }, what);
+        }
+    }
+
+    #[test]
+    fn cooks_in_use_are_never_let_go() {
+        let mut p = Prepared::new();
+        let pass = p.prepare();
+        p.live.accept_resize(&pass.store, 0);
+
+        // Another texture set reads the first strokes' cooks
+        let other: Vec<_> = p.live.uses().into_iter().map(|(use_, key)| (GraphUse { set: 1, ..use_ }, key)).collect();
+        p.live.set_uses(p.live.uses().into_iter().chain(other.iter().cloned()).collect());
+
+        // ... and a preparation is running, which has read them too, while newer strokes come in
+        let running = p.live.for_resize(Default::default(), 0);
+        let running = p.prepare_in(running);
+        let before = p.f.pixels.clone();
+        for at in [8, 30, 44] {
+            dab(&mut p.f, p.paint[0], at, [0.9, 0.5, 0.0]);
+            let pass = p.prepare();
+            p.live.accept_resize(&pass.store, 0);
+            p.live.release_replaced(0);
+            assert_eq!(p.live.replaced_bytes(), 0);
+            assert!(p.live.uses().values().chain(other.iter().map(|(_, key)| key)).all(|key| p.live.resident_cook(key).is_some()));
+        }
+
+        // No set reads them any more, and the preparation still has its own
+        p.live.set_uses(p.live.uses().into_iter().filter(|(use_, _)| use_.set == 0).collect());
+        assert_eq!(p.live.release_replaced(0), 2);
+        p.f.pixels = before;
+        p.assert_as_uncached(&running, "running");
+        p.live.accept_resize(&running.store, 0);
+        p.live.release_replaced(0);
+        p.assert_as_uncached(&Pass { store: p.live.clone(), reused: 0 }, "taken over");
+    }
+
+    #[test]
     fn a_stopped_preparation_keeps_what_it_did_not_reach_and_what_it_finished() {
         let mut p = Prepared::new();
         p.prepare();

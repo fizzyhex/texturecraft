@@ -23,6 +23,7 @@ mod outputs;
 mod parameters;
 mod plans;
 mod profiling;
+mod replaced;
 pub mod spill;
 pub use parameters::GraphParameter;
 
@@ -599,6 +600,8 @@ pub struct CookCache {
     /// The cook each use read last.
     uses: Mutex<BTreeMap<GraphUse, CookUse>>,
     problems: Mutex<BTreeMap<GraphUse, UseProblem>>,
+    /// Cooks no use reads any more ([`GraphStore::release_replaced`]).
+    replaced: Mutex<replaced::Replaced>,
     renders: AtomicUsize,
     parsed: Mutex<HashMap<String, Arc<PreparedGraph>>>,
     outputs: Mutex<outputs::OutputCache>,
@@ -698,6 +701,7 @@ impl GraphStore {
     /// Preserve completed results and install the new uses only after the resize has been accepted.
     pub fn accept_resize(&self, prepared: &GraphStore, set: usize) {
         for (key, result) in prepared.cooks.cooks.values() {
+            self.touch_cook(&key);
             self.cooks.cooks.insert(key, result);
         }
         let uses = lock(&prepared.cooks.uses).clone();
@@ -1208,6 +1212,9 @@ impl GraphStore {
         let accelerator = self.accelerator();
         let base = self.reference_key(g, env, given).ok_or_else(|| format!("graphs nested deeper than {MAX_GRAPH_NESTING}"))?;
         let key = self.backend_key(base, accelerator.as_deref());
+        if depth > 0 {
+            self.touch_cook(&key);
+        }
         if let Some(Ok(done)) = self.cooks.cooks.get(&key) {
             return Ok((key, done));
         }

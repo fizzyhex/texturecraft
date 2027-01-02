@@ -1321,6 +1321,24 @@ fn a_project_opened_from_its_file_reads_cooks_when_they_are_needed() {
 }
 
 #[test]
+fn a_save_holds_the_cooks_an_edit_lets_go_of_meanwhile() {
+    let (pf, key) = graph_sample();
+    let mut entries = Vec::new();
+    graph_entries(&pf, SimpleFileOptions::default(), &mut entries).unwrap();
+    let cooked: Vec<_> = entries.into_iter().filter(|entry| entry.name.contains(&key)).collect();
+    assert_eq!(cooked.len(), 2);
+
+    // The edit's own cook is read now, and the one being saved goes
+    pf.graphs.set_uses(BTreeMap::new());
+    assert!(pf.graphs.release_replaced(0) > 0 && pf.graphs.cooked(&key).is_none());
+    for entry in cooked {
+        let mut written = Vec::new();
+        (entry.body)(&mut written).unwrap();
+        assert!(!written.is_empty(), "{}", entry.name);
+    }
+}
+
+#[test]
 fn graph_texts_and_cooks_round_trip_byte_for_byte() {
     let (pf, key) = graph_sample();
     let bytes = save_project_bytes(&pf).unwrap();

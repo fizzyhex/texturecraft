@@ -626,6 +626,8 @@ pub struct Session {
     pub caches: Vec<SetCache>,
     pub(crate) undo: VecDeque<(String, Document)>,
     pub(crate) redo: Vec<(String, Document)>,
+    /// Most bytes of graph cooks kept for an undo, which nothing shown reads ([`COOK_BUDGET`])
+    cook_budget: usize,
     /// New undo steps so far: it moves even when a full history keeps its length
     steps_added: u64,
     /// Set by [`crate::execute`] from a command's `merge` param: its edits continue the previous
@@ -779,6 +781,7 @@ impl Session {
             caches,
             undo: VecDeque::new(),
             redo: Vec::new(),
+            cook_budget: COOK_BUDGET,
             steps_added: 0,
             merge_edits: false,
             tool: ToolState::default(),
@@ -1408,6 +1411,9 @@ impl Session {
         self.modified = true;
         self.revision = self.revision.wrapping_add(1);
         self.save_revision = self.save_revision.wrapping_add(1);
+
+        // What the edits before left unread; the uses still name what the document shows
+        self.doc.graphs.release_replaced(self.cook_budget);
     }
 
     /// Make caches agree with the project's texture sets (resolution or channel changes). Fails,
@@ -2184,7 +2190,7 @@ pub const SET_DATA_BUDGET: usize = 1 << 30;
 /// set starts compositing (`ImageStore::release`).
 pub const IMAGE_BUDGET: usize = 512 << 20;
 /// Bytes of graph cooks a document holds before those that can be read again are let go when another texture set
-/// starts compositing (`GraphStore::release_reloadable`).
+/// starts compositing (`GraphStore::release_reloadable`), and of those edits replaced (`GraphStore::release_replaced`).
 pub const COOK_BUDGET: usize = 512 << 20;
 /// The most a budgeted update spends on settling tiles (what they show is already right).
 pub const SETTLE_BUDGET_MS: f64 = 6.0;
@@ -2439,6 +2445,47 @@ mod failing_caches {
                 false
             }
             None => false,
+        }
+    }
+}
+
+#[cfg(test)]
+mod replaced_cook_tests {
+    use super::*;
+    use serde_json::json;
+    use texturecraft_core::{Effect, EffectKind, GraphInput, GraphRef, Projection};
+
+    #[test]
+    fn edits_under_a_graph_hold_no_more_cooks_than_the_budget_and_undo_to_the_same_pixels() {
+        let mut session = Session::new_project("Graph", texturecraft_geom::primitives::plane(1.0, 1), "builtin:plane", None, 128).unwrap();
+        crate::execute(&mut session, "layer.add.fill", &json!({"color":[0.3,0.2,0.7]})).unwrap();
+        let layer = session.selected_layer().unwrap();
+        let invert = session.doc.graphs.add_text("format 3\nsize 16\nnode 1 input idx=0\nnode 2 invert in=@1\noutput out 2\n");
+        let mut graph = GraphRef::new(invert, "invert");
+        graph.inputs.insert(0, GraphInput::Stack { channel: None });
+        let id = session.doc.project.alloc_id();
+        let effect = Effect::new(id, EffectKind::Graph { graph, projection: Projection::default() });
+        session.doc.project.layer_mut(layer).unwrap().content_effects.push(effect);
+        session.caches[0].invalidate_all();
+        session.cook_budget = 0;
+        session.update();
+        let in_use = session.doc.graphs.held_bytes();
+        assert!(in_use > 0);
+
+        let mut shown = vec![session.caches[0].composite.clone()];
+        for step in 1..=6u8 {
+            let color = [0.1 * f32::from(step), 0.5, 0.2];
+            crate::execute(&mut session, "layer.fill.set", &json!({"layer":layer.0,"channel":"baseColor","color":color})).unwrap();
+            session.update();
+            assert!(session.doc.graphs.held_bytes() <= 2 * in_use, "step {step}: {} bytes, {in_use} in use", session.doc.graphs.held_bytes());
+            assert!(shown.last() != Some(&session.caches[0].composite), "step {step} changes what is shown");
+            shown.push(session.caches[0].composite.clone());
+        }
+        for before in shown.iter().rev().skip(1) {
+            session.undo().unwrap();
+            session.update();
+            assert!(session.caches[0].composite == *before);
+            assert!(session.doc.graphs.held_bytes() <= 2 * in_use);
         }
     }
 }
