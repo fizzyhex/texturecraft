@@ -1,15 +1,15 @@
 use super::brush_compiles::StrokePipelines;
+use super::brush_geometry::{self, BrushGeometry, Covers, GeometryWarmup, Rays};
 use super::smudge::GpuSmudge;
 use super::{
-    Arc, BrushInput, Bvh, EyeDepth, GpuBrushStroke, GpuStencil, ImageRes, Mat4, Parameters, SpareAlpha, TILE, Tiles, UvGBuffer, Visibility, Weak, clear_tiles,
-    extent, gpu_stencil, storage, texture,
+    Arc, BrushInput, EyeDepth, GpuBrushStroke, GpuStencil, ImageRes, Mat4, Parameters, SpareAlpha, TILE, Tiles, Visibility, Weak, clear_tiles, extent,
+    gpu_stencil, texture,
 };
 use crate::gpu_alpha::AlphaGenerator;
-use rayon::slice::ParallelSliceMut;
 use texturecraft_paint::alphas::{LibraryAlpha, LibraryAlphaParams};
 
 pub(crate) struct BrushPipeline {
-    pub(super) rays: Option<(Weak<Bvh>, wgpu::Buffer, wgpu::Buffer)>,
+    pub(super) rays: Option<Rays>,
     pub(super) depth: Option<(Weak<EyeDepth>, wgpu::TextureView)>,
     pub(super) stencil_image: Option<(Weak<ImageRes>, wgpu::TextureView)>,
     /// The library alpha generated on the GPU: its id, settings and side, and its texture
@@ -19,7 +19,9 @@ pub(crate) struct BrushPipeline {
     pub(super) projection_readback: Option<wgpu::ComputePipeline>,
     pub(super) spare_alpha: SpareAlpha,
     /// The surfaces sharing UVs with each texel's owner, for the last G-buffer that has them
-    pub(super) covers: Option<(Weak<UvGBuffer>, SurfaceCovers)>,
+    pub(super) covers: Option<Covers>,
+    /// The rays and covers a worker prepares for the shown set
+    pub(super) warming: Option<GeometryWarmup>,
     /// Bound when the set has no shared surfaces
     pub(super) no_covers: SurfaceCovers,
 }
@@ -27,15 +29,63 @@ pub(crate) struct BrushPipeline {
 mod surface_covers;
 pub(super) use surface_covers::SurfaceCovers;
 
-/// Marks a texel's last covering triangle
-const LAST_COVER: u32 = 1 << 31;
-
 impl BrushPipeline {
     pub(crate) fn clear_visibility(&mut self) {
         self.rays = None;
         self.depth = None;
         self.stencil_image = None;
         self.covers = None;
+        self.warming = None;
+    }
+
+    /// Have a worker prepare what strokes on `geometry` will read, where it is not kept yet
+    pub(crate) fn warm_geometry(&mut self, gpu: (&wgpu::Device, &wgpu::Queue), workers: &Arc<crate::compile_queue::CompileQueue>, geometry: &BrushGeometry) {
+        self.take_warmed();
+        if self.warming.as_ref().is_some_and(|warming| warming.prepares(geometry)) {
+            return;
+        }
+
+        // What replaced meshes and resolutions left goes now, not with the next stroke
+        self.warming = None;
+        self.rays.take_if(|(bvh, ..)| bvh.strong_count() == 0);
+        self.covers.take_if(|(uv, _)| uv.strong_count() == 0);
+
+        let needs_rays = self.rays.as_ref().is_none_or(|(bvh, ..)| !bvh.ptr_eq(&Arc::downgrade(&geometry.bvh)));
+        let needs_covers = geometry.uv.shared_surfaces && self.covers.as_ref().is_none_or(|(uv, _)| !uv.ptr_eq(&Arc::downgrade(&geometry.uv)));
+        if needs_rays || needs_covers {
+            match GeometryWarmup::start(gpu, workers, geometry, (needs_rays, needs_covers)) {
+                Ok(warming) => self.warming = Some(warming),
+                Err(error) => log::debug!("the first stroke prepares the brush geometry, its worker could not start: {error}"),
+            }
+        }
+    }
+
+    /// Keep what the worker made for the next strokes, if it is done. After an error the stroke tries again itself.
+    pub(crate) fn take_warmed(&mut self) {
+        let Some(prepared) = self.warming.as_mut().and_then(GeometryWarmup::take) else { return };
+        self.warming = None;
+        match prepared {
+            Ok(prepared) => {
+                self.rays = prepared.rays.or(self.rays.take());
+                self.covers = prepared.covers.or(self.covers.take());
+            }
+            Err(error) => log::debug!("the first stroke prepares the brush geometry: {error}"),
+        }
+    }
+
+    /// Whether the worker is done and nothing took what it made
+    pub(crate) fn has_warmed(&self) -> bool {
+        self.warming.as_ref().is_some_and(GeometryWarmup::finished)
+    }
+
+    /// GPU memory of the rays and covers kept for the next strokes
+    pub(crate) fn geometry_bytes(&self) -> u64 {
+        let rays = self.rays.as_ref().map_or(0, |(_, nodes, triangles)| nodes.size() + triangles.size());
+        let covers = self.covers.as_ref().map_or(0, |(_, covers)| {
+            let first = covers.first.texture();
+            u64::from(first.width()) * u64::from(first.height()) * 4 + covers.entries.size()
+        });
+        rays + covers
     }
 
     pub fn new(device: &wgpu::Device) -> Self {
@@ -54,6 +104,7 @@ impl BrushPipeline {
             projection_readback: None,
             spare_alpha: SpareAlpha::default(),
             covers: None,
+            warming: None,
             no_covers,
         }
     }
@@ -75,6 +126,18 @@ impl BrushPipeline {
     #[cfg(test)]
     pub(crate) fn has_rays(&self) -> bool {
         self.rays.is_some()
+    }
+
+    /// Tests: whether a worker still prepares rays or covers
+    #[cfg(test)]
+    pub(crate) fn is_warming(&self) -> bool {
+        self.warming.is_some()
+    }
+
+    /// Tests: the kept nodes and cover entries, to tell whether a stroke made new ones
+    #[cfg(test)]
+    pub(crate) fn kept_geometry(&self) -> Option<(wgpu::Buffer, wgpu::Buffer)> {
+        Some((self.rays.as_ref()?.1.clone(), self.covers.as_ref()?.1.entries.clone()))
     }
 
     /// Tests: whether surface covers are kept for a G-buffer
@@ -162,58 +225,14 @@ impl BrushPipeline {
         }
 
         self.covers = None;
-        let limits = device.limits();
-        let buffer_bytes = limits.max_storage_buffer_binding_size.min(limits.max_buffer_size);
-        let entry_bytes = size_of::<[u32; 3]>() as u64;
-        let storage_entries = buffer_bytes / entry_bytes;
-        let refusal = || "The surfaces sharing UVs exceed this adapter's buffer limits.".to_owned();
-        if storage_entries == 0 {
-            return Err(refusal());
-        }
-
-        let max_entries = storage_entries.min(u64::from(LAST_COVER / 3 - 1)) as usize;
-        let mut covers = texturecraft_paint::non_owner_covers(&input.mesh, input.material, &input.uv, max_entries).ok_or_else(refusal)?;
-        covers.par_sort_unstable_by_key(|&(texel, triangle, _)| (texel, triangle));
-
-        let (width, height) = (input.uv.width, input.uv.height);
-        let mut first = vec![0_u32; width as usize * height as usize];
-        let mut entries = Vec::with_capacity(covers.len().max(1) * 3);
-        for (index, &(texel, triangle, [second, third])) in covers.iter().enumerate() {
-            if first[texel] == 0 {
-                first[texel] = index as u32 + 1;
-            }
-
-            let last = covers.get(index + 1).is_none_or(|next| next.0 != texel);
-            entries.extend([triangle | if last { LAST_COVER } else { 0 }, second.to_bits(), third.to_bits()]);
-        }
-        if entries.is_empty() {
-            entries.extend([0; 3]);
-        }
-
-        let first_texture = texture(device, [width, height], wgpu::TextureFormat::R32Uint);
-        queue.write_texture(
-            first_texture.as_image_copy(),
-            bytemuck::cast_slice(&first),
-            wgpu::TexelCopyBufferLayout { offset: 0, bytes_per_row: Some(width * 4), rows_per_image: None },
-            extent(width, height),
-        );
-        let covers = SurfaceCovers { first: first_texture.create_view(&Default::default()), entries: storage(device, "tc_brush_covers", &entries) };
-        self.covers = Some((key, covers.clone()));
-        Ok(covers)
+        let covers = brush_geometry::covers(device, queue, &input.mesh, input.material, &input.uv)?;
+        Ok(self.covers.insert(covers).1.clone())
     }
 
     pub(super) fn visibility(&mut self, device: &wgpu::Device, queue: &wgpu::Queue, input: &BrushInput) -> Result<Visibility, String> {
         let key = Arc::downgrade(&input.bvh);
         if self.rays.as_ref().is_none_or(|(last, ..)| !last.ptr_eq(&key)) {
-            let (node_rows, triangle_rows) = crate::gpu_trace::bvh_row_counts(&input.bvh);
-            let bytes = (node_rows.max(triangle_rows) as u64).saturating_mul(size_of::<[u32; 4]>() as u64);
-            if bytes > device.limits().max_storage_buffer_binding_size.min(device.limits().max_buffer_size) {
-                return Err("mesh visibility buffers exceed this adapter's limits".into());
-            }
-
-            let (mut nodes, mut triangles) = (Vec::new(), Vec::new());
-            crate::gpu_trace::append_bvh_rows(&input.bvh, &mut nodes, &mut triangles, |_| ([0; 3], [0; 4]));
-            self.rays = Some((key, storage(device, "tc_brush_nodes", &nodes), storage(device, "tc_brush_triangles", &triangles)));
+            self.rays = Some(brush_geometry::rays(device, &input.bvh)?);
         }
         let (_, nodes, triangles) = self.rays.as_ref().ok_or("brush meshes are missing")?;
         let depth = if let Some(depth) = &input.depth {
@@ -267,6 +286,9 @@ impl BrushPipeline {
                 depth: texture(device, [1, 1], wgpu::TextureFormat::R32Float).create_view(&Default::default()),
             }
         } else {
+            // What the worker has not finished, this stroke prepares itself
+            self.take_warmed();
+            self.warming = None;
             self.visibility(device, queue, &input)?
         };
         let spare = self.spare_alpha.lock().ok().and_then(|mut spare| spare.take());

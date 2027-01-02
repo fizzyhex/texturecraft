@@ -10,6 +10,8 @@ use eframe::egui_wgpu::{self, CallbackResources, CallbackTrait, ScreenDescriptor
 use rayon::prelude::*;
 use texturecraft_engine::compose::{DisplayKind, ImageRes, display_tile_bytes, kinds_for};
 use texturecraft_engine::core::{AoMixing, BakedMap, Channel, LayerId};
+#[cfg(not(target_arch = "wasm32"))]
+use texturecraft_engine::geom::{Bvh, UvGBuffer};
 use texturecraft_engine::geom::{Mesh, glam::Vec2};
 use texturecraft_engine::session::ReleasedDab;
 use texturecraft_engine::{Session, ViewMode};
@@ -27,7 +29,7 @@ use texturecraft_render::renderer::ViewportHeight;
 use texturecraft_render::{BakeVisualization, CageGeometry, Frame, Renderer, wgpu};
 #[cfg(not(target_arch = "wasm32"))]
 use texturecraft_render::{
-    gpu_brush::{BrushInput, BrushPipelineKey, GpuBrushStroke},
+    gpu_brush::{BrushGeometry, BrushInput, BrushPipelineKey, GpuBrushStroke},
     gpu_composite::{LiveBrush, LiveBrushTarget},
 };
 
@@ -146,6 +148,9 @@ pub struct SceneSync {
     /// Brush kernels to prepare, each with whether a shown view uses it
     #[cfg(not(target_arch = "wasm32"))]
     prewarm_brush: Vec<(BrushPipelineKey, bool)>,
+    /// The shown set's mesh and UVs, for a worker to prepare for its first stroke
+    #[cfg(not(target_arch = "wasm32"))]
+    prewarm_geometry: Option<BrushGeometry>,
     #[cfg(not(target_arch = "wasm32"))]
     prewarm_shelf: Option<Arc<Vec<CompositeProgram>>>,
     /// The set whose live clone or smudge pipelines the GPU starts compiling ahead (the tool is
@@ -263,6 +268,9 @@ impl SceneSync {
             }
             for &(brush, shown) in &self.prewarm_brush {
                 renderer.prewarm_gpu_brush(device, brush, shown);
+            }
+            if let Some(geometry) = &self.prewarm_geometry {
+                renderer.prewarm_brush_geometry(device, queue, geometry);
             }
         }
         if let Some(ts) = self.prewarm_pickup {
@@ -515,6 +523,9 @@ pub struct GpuLink {
     /// The brush kernels last prepared, each with whether a shown view uses it
     #[cfg(not(target_arch = "wasm32"))]
     warmed_brush: Vec<(BrushPipelineKey, bool)>,
+    /// The ray tree and G-buffer last prepared for strokes
+    #[cfg(not(target_arch = "wasm32"))]
+    warmed_geometry: (Weak<Bvh>, Weak<UvGBuffer>),
     /// The views shown: their brush kernels compile ahead of a hidden view's
     #[cfg(not(target_arch = "wasm32"))]
     pub(crate) view_layout: crate::state::ViewLayout,
@@ -742,6 +753,8 @@ pub(crate) fn init(
         shelf_warmup: ShelfPipelineWarmup::default(),
         #[cfg(not(target_arch = "wasm32"))]
         warmed_brush: Vec::new(),
+        #[cfg(not(target_arch = "wasm32"))]
+        warmed_geometry: Default::default(),
         #[cfg(not(target_arch = "wasm32"))]
         view_layout: Default::default(),
         gpu_composite_enabled: !cfg!(target_arch = "wasm32")
@@ -1066,6 +1079,20 @@ impl GpuLink {
                 out.prewarm_brush = keys.clone();
                 self.warmed_brush = keys;
             }
+
+            // Strokes in the 2D view alone read only the UV coverage, and a running one has prepared what it reads
+            let geometry = (Arc::downgrade(&session.bvh), Arc::downgrade(&cache.gbuf));
+            let warmed = self.warmed_geometry.0.ptr_eq(&geometry.0) && self.warmed_geometry.1.ptr_eq(&geometry.1);
+            if (shown.0 || uv_stencil)
+                && !warmed
+                && !session.stroke_active()
+                && self.brush_device(session).is_some()
+                && let Some(set) = session.doc.project.texture_sets.get(ts)
+            {
+                let (mesh, bvh, uv) = (session.mesh.clone(), session.bvh.clone(), cache.gbuf.clone());
+                out.prewarm_geometry = Some(BrushGeometry { mesh, bvh, uv, material: set.material });
+                self.warmed_geometry = geometry;
+            }
         }
 
         // The shelf's speculative warmup starts and compiles only while the user is idle
@@ -1331,6 +1358,7 @@ impl GpuLink {
             {
                 self.shelf_warmup.reset();
                 self.warmed_brush.clear();
+                self.warmed_geometry = Default::default();
             }
             if texturecraft_engine::log::gpu_diagnostics_enabled() {
                 session.log.performance("GPU trace viewport: resending a dropped scene update");
@@ -2484,6 +2512,8 @@ pub(crate) mod tests {
             shelf_warmup: ShelfPipelineWarmup::default(),
             #[cfg(not(target_arch = "wasm32"))]
             warmed_brush: Vec::new(),
+            #[cfg(not(target_arch = "wasm32"))]
+            warmed_geometry: Default::default(),
             #[cfg(not(target_arch = "wasm32"))]
             view_layout: Default::default(),
             gpu_composite_enabled: false,
@@ -4487,6 +4517,32 @@ pub(crate) mod tests {
         let coverage = BrushPipelineKey::from_settings(&session.tool.brush, false, false, false);
 
         assert!(scene.prewarm_brush.contains(&(coverage, true)), "the visible UV stroke needs the coverage-only kernel");
+    }
+
+    /// The shown set's geometry is prepared once, again after a new resolution, and never for the 2D view alone
+    #[cfg(not(target_arch = "wasm32"))]
+    #[test]
+    fn a_shown_set_prepares_its_brush_geometry_once_per_resolution() {
+        let Some(gpu) = Headless::for_required_tests() else { return };
+        let mut session = Session::new_project("Geometry", primitives::plane(1.0, 1), "builtin:plane", None, 128).unwrap();
+        execute(&mut session, "tool.select", &json!({"tool": "paint"})).unwrap();
+        let mut link = link();
+        link.gpu_composite_enabled = true;
+        link.real_gpu = true;
+        link.brush_device = Some(Arc::new(HeadlessBrush(Mutex::new(gpu))));
+
+        link.view_layout = crate::state::ViewLayout::Only2D;
+        assert!(link.sync(&mut session, None, None, 0, 0.0).prewarm_geometry.is_none(), "the 2D view reads only UV coverage");
+
+        link.view_layout = crate::state::ViewLayout::Split;
+        let geometry = link.sync(&mut session, None, None, 0, 0.0).prewarm_geometry.expect("the 3D view's strokes read the geometry");
+        assert!(Arc::ptr_eq(&geometry.bvh, &session.bvh) && Arc::ptr_eq(&geometry.uv, &session.caches[0].gbuf));
+        drop(geometry);
+        assert!(link.sync(&mut session, None, None, 0, 0.0).prewarm_geometry.is_none(), "one request per set and resolution");
+
+        execute(&mut session, "textureSet.resolution", &json!({"ts": 0, "resolution": 256})).unwrap();
+        let geometry = link.sync(&mut session, None, None, 0, 0.0).prewarm_geometry.expect("a new resolution has a new G-buffer");
+        assert_eq!(geometry.uv.width, 256);
     }
 
     /// With the clone or smudge tool picked, the frame asks the renderer to compile the active

@@ -2015,6 +2015,29 @@ impl Renderer {
             && self.brush_compiles.get(device, &self.compiles, key, Some(priority)).is_ok_and(|ready| ready.is_some())
     }
 
+    /// Prepare on a worker what the strokes on a shown set read of its mesh and UVs, unless the GPU memory budget has no
+    /// room for it. A stroke that comes first prepares it itself.
+    #[cfg(not(target_arch = "wasm32"))]
+    pub fn prewarm_brush_geometry(&mut self, device: &wgpu::Device, queue: &wgpu::Queue, geometry: &crate::gpu_brush::BrushGeometry) {
+        if !self.asynchronous_compile || !Self::supports_gpu_brush(device) {
+            return;
+        }
+
+        let held = self.compositor.as_ref().map_or(0, GpuCompositor::held_bytes);
+        if held.saturating_add(geometry.estimated_bytes()) > self.memory_budget.bytes() {
+            return;
+        }
+
+        match Self::take_brush(&mut self.brush, device) {
+            Ok(mut brush) => {
+                brush.warm_geometry((device, queue), &self.compiles.device_pipelines().queue, geometry);
+                self.brush = Some(brush);
+                self.composite_inputs_changed = true;
+            }
+            Err(error) => log::debug!("the GPU brush could not prepare ahead of a stroke: {error}"),
+        }
+    }
+
     #[cfg(not(target_arch = "wasm32"))]
     pub fn start_gpu_brush(
         &mut self,
@@ -2078,8 +2101,10 @@ impl Renderer {
             None => stroke,
         };
 
-        // Keep retryable compositor inputs and discard brush resources the device may have invalidated
-        if !matches!(stroke, Ok(Ok(_))) {
+        // Keep retryable compositor inputs and discard brush resources the device may have invalidated. A start that only
+        // waits for its surface has touched none of them, and the next stroke needs what a worker prepared.
+        let waits = matches!(&stroke, Ok(Err(reason)) if reason == GPU_SURFACE_PENDING);
+        if !waits && !matches!(stroke, Ok(Ok(_))) {
             brush.forget_failed_start();
         }
 
@@ -2157,6 +2182,11 @@ impl Renderer {
 
     /// Whether a viewport cache report is due. Callers can limit how often they count the inputs.
     pub fn composite_inputs_changed(&self) -> bool {
+        #[cfg(not(target_arch = "wasm32"))]
+        if self.brush.as_ref().is_some_and(crate::gpu_brush::BrushPipeline::has_warmed) {
+            return true;
+        }
+
         self.composite_inputs_changed || self.async_cache_bytes() != self.sampled_async_bytes
     }
 
@@ -2170,7 +2200,8 @@ impl Renderer {
         self.compositor.as_ref().map_or_else(|| self.material_cache_accounting.detached_bytes(), GpuCompositor::async_input_bytes)
     }
 
-    /// Bytes counted by the compositor's input-cache eviction, excluding other GPU allocations.
+    /// Bytes counted by the compositor's input-cache eviction and those of the geometry kept for the brush, excluding
+    /// other GPU allocations.
     pub fn sample_composite_input_bytes(&mut self) -> u64 {
         let (held_bytes, async_bytes) = self.compositor.as_ref().map_or_else(
             || {
@@ -2179,6 +2210,12 @@ impl Renderer {
             },
             GpuCompositor::held_and_async_bytes,
         );
+        #[cfg(not(target_arch = "wasm32"))]
+        let held_bytes = held_bytes
+            + self.brush.as_mut().map_or(0, |brush| {
+                brush.take_warmed();
+                brush.geometry_bytes()
+            });
 
         self.composite_inputs_changed = false;
         self.sampled_async_bytes = async_bytes;
@@ -3447,6 +3484,12 @@ impl Renderer {
         }
         self.content_rev += 1;
         Ok(())
+    }
+
+    /// Tests: the GPU brush, for what it keeps and prepares
+    #[cfg(all(test, not(target_arch = "wasm32")))]
+    pub(crate) fn gpu_brush(&self) -> Option<&crate::gpu_brush::BrushPipeline> {
+        self.brush.as_ref()
     }
 
     /// Tests: whether the GPU brush keeps surface covers

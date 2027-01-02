@@ -31,6 +31,7 @@ const PROJECTION_READBACK_TILES: usize = 64;
 
 mod brush_compile;
 mod brush_compiles;
+mod brush_geometry;
 mod brush_input;
 mod brush_pipeline;
 mod brush_pipeline_key;
@@ -45,6 +46,7 @@ mod smudge;
 mod visibility;
 
 pub(crate) use brush_compiles::BrushCompiles;
+pub use brush_geometry::BrushGeometry;
 pub use brush_input::BrushInput;
 pub(crate) use brush_pipeline::BrushPipeline;
 use brush_pipeline::SurfaceCovers;
@@ -772,6 +774,150 @@ mod tests {
         assert_eq!(gpu.renderer.library_tip_side(), Some(size.min(gpu.device.limits().max_texture_dimension_2d)));
         assert_eq!(brush_pipeline::library_tip_side(0.05, (size, size), u32::MAX), 512, "a small brush keeps the CPU image's side");
         assert_eq!(brush_pipeline::library_tip_side(0.5, (8192, 4096), 4096), 4096, "the device's texture side bounds the tip");
+    }
+
+    /// Two walls with the same UVs, at `side` texels
+    fn shared_walls(side: u32) -> BrushGeometry {
+        let wall = |shift: f32| [(-1.0, -1.0), (1.0, -1.0), (-1.0, 1.0), (1.0, 1.0)].map(|(x, y)| Vec3::new(x + shift, y, 0.0));
+        let uvs = [(0.1, 0.9), (0.9, 0.9), (0.1, 0.1), (0.9, 0.1)].map(|(u, v)| Vec2::new(u, v));
+        let mesh = Mesh::from_parts(
+            wall(0.0).into_iter().chain(wall(4.0)).collect(),
+            Some(vec![Vec3::Z; 8]),
+            uvs.into_iter().chain(uvs).collect(),
+            vec![0, 1, 2, 2, 1, 3, 4, 5, 6, 6, 5, 7],
+            "Walls",
+        )
+        .unwrap();
+        let (bvh, uv) = (Arc::new(Bvh::new(&mesh)), Arc::new(UvGBuffer::new(&mesh, 0, side, side).unwrap()));
+        assert!(uv.shared_surfaces);
+        BrushGeometry { mesh: Arc::new(mesh), bvh, uv, material: 0 }
+    }
+
+    fn stroke_on(gpu: &mut Headless, geometry: &BrushGeometry) -> TileImage {
+        let BrushGeometry { mesh, bvh, uv, material } = geometry.clone();
+        let settings = BrushSettings { backface_culling: false, ..Default::default() };
+        let input = BrushInput { mesh, bvh, uv, material, depth: None, settings, alpha_image: None, stencil: None, limit: None, clone: None, smudge: None };
+        let dab = |center: Vec3| Stamp {
+            center,
+            normal: Vec3::Z,
+            tangent: Vec3::X,
+            bitangent: Vec3::Y,
+            radius: 0.3,
+            flow: 0.8,
+            hardness: 0.5,
+            depth: 1.0,
+            seed: 0,
+            source: None,
+        };
+        let mut stroke = gpu.renderer.start_gpu_brush(&gpu.device, &gpu.queue, input).unwrap();
+        let tiles = stroke.append_world(&[dab(Vec3::new(-0.5, 0.3, 0.0)), dab(Vec3::new(4.5, -0.3, 0.0))]).unwrap();
+        stroke.read_alpha(&tiles).unwrap()
+    }
+
+    fn wait_for_geometry(gpu: &Headless) {
+        let waiting_since = std::time::Instant::now();
+        while !gpu.renderer.gpu_brush().is_some_and(BrushPipeline::has_warmed) {
+            assert!(waiting_since.elapsed() < std::time::Duration::from_secs(60), "the worker prepares the brush geometry");
+            std::thread::sleep(std::time::Duration::from_millis(5));
+        }
+    }
+
+    /// The first stroke takes what the worker made, counted in the cache sample, and paints what it would have painted
+    /// preparing it itself
+    #[test]
+    fn a_first_stroke_reuses_the_geometry_prepared_ahead() {
+        let (Some(mut cold), Some(mut gpu)) = (Headless::for_required_tests(), Headless::for_required_tests()) else { return };
+        let walls = shared_walls(128);
+        let expected = stroke_on(&mut cold, &walls);
+        assert!(expected.get(38, 48)[0] > 0 && expected.get(89, 79)[0] > 0, "both walls are painted");
+
+        gpu.renderer.set_asynchronous_compile(true);
+        let before = gpu.renderer.sample_composite_input_bytes();
+        gpu.renderer.prewarm_brush_geometry(&gpu.device, &gpu.queue, &walls);
+        wait_for_geometry(&gpu);
+        assert!(gpu.renderer.composite_inputs_changed(), "finished geometry asks for a new sample");
+        assert!(gpu.renderer.sample_composite_input_bytes() >= before + 128 * 128 * 4, "the covers and rays count");
+
+        let prepared = gpu.renderer.gpu_brush().and_then(BrushPipeline::kept_geometry).expect("rays and covers are kept");
+        assert!(stroke_on(&mut gpu, &walls) == expected, "the prepared geometry paints the same texels");
+        assert!(gpu.renderer.gpu_brush().and_then(BrushPipeline::kept_geometry) == Some(prepared), "the stroke made no geometry of its own");
+    }
+
+    /// A stroke before the worker is done prepares its geometry as ever, and the late result does not replace it
+    #[test]
+    fn a_stroke_ahead_of_the_worker_prepares_its_own_geometry() {
+        let (Some(mut cold), Some(mut gpu)) = (Headless::for_required_tests(), Headless::for_required_tests()) else { return };
+        let walls = shared_walls(128);
+        let expected = stroke_on(&mut cold, &walls);
+
+        gpu.renderer.set_asynchronous_compile(true);
+        let compiles = gpu.renderer.pipeline_compiles();
+        let workers = compiles.device_pipelines().queue.occupy_workers();
+        gpu.renderer.prewarm_brush_geometry(&gpu.device, &gpu.queue, &walls);
+        assert!(gpu.renderer.gpu_brush().is_some_and(BrushPipeline::is_warming));
+        assert!(stroke_on(&mut gpu, &walls) == expected);
+        assert!(!gpu.renderer.gpu_brush().is_some_and(BrushPipeline::is_warming), "the stroke no longer waits for the worker");
+        drop(workers);
+
+        let kept = gpu.renderer.gpu_brush().and_then(BrushPipeline::kept_geometry);
+        assert!(kept.is_some());
+        gpu.renderer.prewarm_brush_geometry(&gpu.device, &gpu.queue, &walls);
+        assert!(!gpu.renderer.gpu_brush().is_some_and(BrushPipeline::is_warming), "kept geometry is not prepared again");
+        assert!(gpu.renderer.gpu_brush().and_then(BrushPipeline::kept_geometry) == kept);
+    }
+
+    /// On a large set the first stroke is refused while its surface uploads, and the app paints it on the CPU. Preparing
+    /// the geometry changes neither that nor loses what the next stroke reads.
+    #[test]
+    fn a_stroke_refused_for_its_surface_keeps_the_prepared_geometry() {
+        use crate::gpu_composite::GPU_SURFACE_PENDING;
+
+        let Some(mut gpu) = Headless::for_required_tests() else { return };
+        gpu.renderer.set_asynchronous_compile(true);
+        let walls = shared_walls(1088);
+        gpu.renderer.prewarm_brush_geometry(&gpu.device, &gpu.queue, &walls);
+        wait_for_geometry(&gpu);
+        gpu.renderer.sample_composite_input_bytes();
+        let prepared = gpu.renderer.gpu_brush().and_then(BrushPipeline::kept_geometry).expect("rays and covers are kept");
+
+        let BrushGeometry { mesh, bvh, uv, material } = walls.clone();
+        let settings = BrushSettings { backface_culling: false, ..Default::default() };
+        let input = BrushInput { mesh, bvh, uv, material, depth: None, settings, alpha_image: None, stencil: None, limit: None, clone: None, smudge: None };
+        let refused = gpu.renderer.start_gpu_brush(&gpu.device, &gpu.queue, input);
+        assert_eq!(refused.err().as_deref(), Some(GPU_SURFACE_PENDING));
+        assert!(gpu.renderer.gpu_brush().and_then(BrushPipeline::kept_geometry) == Some(prepared.clone()));
+
+        gpu.device.poll(wgpu::PollType::wait_indefinitely()).unwrap();
+        assert!(gpu.renderer.advance_pending_surface(&gpu.device, &gpu.queue).unwrap());
+        stroke_on(&mut gpu, &walls);
+        assert!(gpu.renderer.gpu_brush().and_then(BrushPipeline::kept_geometry) == Some(prepared));
+    }
+
+    /// A new resolution replaces the prepared covers, a new mesh drops everything, and a full memory budget prepares nothing
+    #[test]
+    fn prepared_geometry_goes_with_its_resolution_and_mesh() {
+        let Some(mut gpu) = Headless::for_required_tests() else { return };
+        gpu.renderer.set_asynchronous_compile(true);
+        let mut walls = shared_walls(128);
+        gpu.renderer.prewarm_brush_geometry(&gpu.device, &gpu.queue, &walls);
+        wait_for_geometry(&gpu);
+        gpu.renderer.sample_composite_input_bytes();
+        let (rays, covers) = gpu.renderer.gpu_brush().and_then(BrushPipeline::kept_geometry).unwrap();
+
+        walls.uv = Arc::new(UvGBuffer::new(&walls.mesh, 0, 64, 64).unwrap());
+        gpu.renderer.prewarm_brush_geometry(&gpu.device, &gpu.queue, &walls);
+        assert!(!gpu.renderer.has_brush_covers(), "the old resolution's covers are freed at once");
+        wait_for_geometry(&gpu);
+        gpu.renderer.sample_composite_input_bytes();
+        let (same_rays, new_covers) = gpu.renderer.gpu_brush().and_then(BrushPipeline::kept_geometry).unwrap();
+        assert!(same_rays == rays && new_covers != covers, "the mesh's rays stay");
+
+        gpu.renderer.set_mesh(&gpu.device, &gpu.queue, &primitives::plane(1.0, 1), 2);
+        assert!(!gpu.renderer.has_brush_covers() && !gpu.renderer.has_brush_rays());
+
+        gpu.renderer.set_memory_budget(crate::gpu_memory::GpuMemoryBudget { chosen_bytes: Some(1) });
+        gpu.renderer.prewarm_brush_geometry(&gpu.device, &gpu.queue, &walls);
+        assert!(!gpu.renderer.gpu_brush().is_some_and(BrushPipeline::is_warming), "no room in the budget");
     }
 
     /// A failed start drops the surface covers and the mesh buffers it allocated: the retry allocates them again
