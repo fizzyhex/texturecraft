@@ -6,7 +6,7 @@ use crate::paint_window::TileWindow;
 
 use super::paint_tile_plan::PaintTilePlan;
 
-/// Paint tiles kept on the device between the composites of a moving region, such as a stroke's.
+/// Paint tiles kept on the device between composites: a moving region's, such as a stroke's, or the whole set's.
 /// The layout is [`TileWindow::pack`]'s: an offset per image, then the image's tile table. Here
 /// the tables point at tiles that stay resident, so an overlapping window uploads only the tiles
 /// it adds. A tile is found by its shared CPU allocation, which the cache holds: any CPU write
@@ -18,6 +18,18 @@ pub(super) struct PaintTileCache {
     capacity: u64,
     next: u64,
     tiles: HashMap<usize, (TileData, u32)>,
+    /// Built for a whole set, in place of the buffer its draw uploads through: it stays after a stroke
+    whole_set: bool,
+}
+
+/// Images the offsets and tables of a new cache leave room for, in steps: an added layer keeps the tiles
+const IMAGE_STEP: usize = 64;
+
+/// The [`base_words`] of a new cache
+fn roomy_base_words(images: &[TileImage]) -> u64 {
+    let words = base_words(images);
+    let count = images.len().max(1);
+    words / count as u64 * (count + 1).next_multiple_of(IMAGE_STEP) as u64
 }
 
 fn base_words(images: &[TileImage]) -> u64 {
@@ -35,14 +47,30 @@ impl PaintTileCache {
         self.buffer.size()
     }
 
+    pub(super) fn is_whole_set(&self) -> bool {
+        self.whole_set
+    }
+
+    /// The upload of a whole set's `window`. A cache it does not fit gives way to one with no more room than the buffer
+    /// the draw would upload through.
+    pub(super) fn plan_whole(cache: Option<&Self>, images: &[TileImage], window: TileWindow, limit: u64) -> Option<PaintTilePlan> {
+        let mut plan = Self::plan(cache, images, window, limit).or_else(|| Self::plan(None, images, window, limit))?;
+        if let Some(Some(capacity)) = &mut plan.restart {
+            *capacity = plan.next.next_power_of_two().min(limit);
+            plan.whole_set = true;
+        }
+        Some(plan)
+    }
+
     /// The upload of `window` over `images`, or `None` when the window does not fit the cache:
     /// the caller then uploads the window directly, without starting the cache over, and lets
     /// the next window build a cache of its own size
     pub(super) fn plan(cache: Option<&Self>, images: &[TileImage], window: TileWindow, limit: u64) -> Option<PaintTilePlan> {
-        let base = base_words(images);
+        let needed_base = base_words(images);
 
         // A buffer above the current limit (a lowered budget) is not reused
-        let cache = cache.filter(|cache| cache.base == base && cache.capacity <= limit);
+        let cache = cache.filter(|cache| cache.base >= needed_base && cache.capacity <= limit);
+        let base = cache.map_or_else(|| roomy_base_words(images), |cache| cache.base);
         let tiles = || images.iter().flat_map(move |image| (0..window.size[1]).flat_map(move |y| (0..window.size[0]).map(move |x| (image, x, y))));
 
         // The words the window's tiles reach to, from `start`, besides those `known` holds
@@ -54,7 +82,15 @@ impl PaintTileCache {
                 .fold(start, |next, (image, _)| next + (TILE_AREA * image.comps() / 2) as u64)
         };
         let fill = |known: Option<&HashMap<usize, (TileData, u32)>>, start: u64| {
-            let mut plan = PaintTilePlan { header: vec![0; images.len().max(1)], fresh: Vec::new(), added: Vec::new(), start, next: start, restart: None };
+            let mut plan = PaintTilePlan {
+                header: vec![0; images.len().max(1)],
+                fresh: Vec::new(),
+                added: Vec::new(),
+                start,
+                next: start,
+                restart: None,
+                whole_set: false,
+            };
             let mut placed = HashMap::new();
             for (i, image) in images.iter().enumerate() {
                 plan.header[i] = plan.header.len() as u32;
@@ -120,6 +156,7 @@ impl PaintTileCache {
         staged: &mut u64,
         preview: bool,
     ) -> Result<(), String> {
+        let whole_set = plan.whole_set;
         if let Some(restart) = plan.restart {
             let base = plan.start;
             match (restart, cache.as_mut()) {
@@ -136,7 +173,7 @@ impl PaintTileCache {
                         usage: wgpu::BufferUsages::STORAGE | wgpu::BufferUsages::COPY_DST,
                         mapped_at_creation: false,
                     });
-                    *cache = Some(Self { buffer, base, capacity, next: base, tiles: HashMap::new() });
+                    *cache = Some(Self { buffer, base, capacity, next: base, tiles: HashMap::new(), whole_set });
                 }
             }
         }

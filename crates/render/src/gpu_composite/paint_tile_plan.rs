@@ -9,6 +9,8 @@ pub(super) struct PaintTilePlan {
     pub(super) next: u64,
     /// Reset the cache, optionally allocating a buffer of this many words.
     pub(super) restart: Option<Option<u64>>,
+    /// The new cache is a whole set's
+    pub(super) whole_set: bool,
 }
 
 impl PaintTilePlan {

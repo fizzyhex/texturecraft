@@ -172,7 +172,7 @@ pub(crate) struct GpuCompositor {
     /// The projector depth raster's passes, compiled when a program first culls by depth
     pub(super) projector_depth: Option<crate::gpu_image_source::GpuProjectorDepth>,
     pub(super) paint_upload: Option<wgpu::Buffer>,
-    /// Paint tiles kept between the composites of a moving region
+    /// Paint tiles kept between the composites of a moving region, or since a whole-set draw
     paint_tiles: Option<super::paint_tile_cache::PaintTileCache>,
     /// The memory retry's paint window is half the largest window the failed attempt uploaded.
     /// None uses what the device binds.
@@ -784,7 +784,12 @@ impl GpuCompositor {
         self.orphan(previous);
     }
 
-    /// Free the paint tiles kept for a stroke's moving region, once the stroke has ended
+    /// Free the paint tiles kept for a stroke's moving region, once the stroke has ended. A whole set's stay, in
+    /// place of its upload buffer: the next stroke starts with them.
+    pub(crate) fn release_stroke_tiles(&mut self) -> bool {
+        self.paint_tiles.take_if(|tiles| !tiles.is_whole_set()).is_some()
+    }
+
     pub(crate) fn release_paint_tiles(&mut self) -> bool {
         self.paint_tiles.take().is_some()
     }
@@ -1073,7 +1078,7 @@ impl GpuCompositor {
         // A stroke's kept paint tiles upload again under the new budget
         let release_tiles = self.paint_tiles.is_some() && budget != u64::MAX && self.held_bytes() > budget;
         if release_tiles {
-            self.release_paint_tiles();
+            self.paint_tiles = None;
         }
         #[cfg(not(target_arch = "wasm32"))]
         if lowered && let Some(upload) = &mut self.warm_upload {
@@ -2502,8 +2507,15 @@ impl GpuCompositor {
         }
         let start_window = warm_window.as_deref().filter(|cursor| cursor.paint_words == max_words).map_or(0, |cursor| cursor.next);
 
-        // A stroke retains tiles for later overlapping windows until a whole-set draw or retry
-        let keeps_tiles = self.paint_word_limit.is_none() && warm_window.is_none() && program.region.is_some() && gather.is_none();
+        // A stroke retains tiles for later overlapping windows, and a whole-set draw in one window keeps its own for the
+        // next stroke. Any other whole-set draw or retry ends the stroke's region; a capture leaves it
+        let picture = !(program.is_thumbnail() || program.is_mask_preview() || program.is_capture() || program.micro.is_capture());
+        let whole_set = program.region.is_none() && picture;
+        let viewport = warm_window.is_none() && gather.is_none();
+        let keeps_tiles = self.paint_word_limit.is_none() && viewport && (program.region.is_some() || whole_set && windows.len() == 1);
+        if whole_set && viewport && !keeps_tiles {
+            self.paint_tiles = None;
+        }
         for (index, (chunk, window, words)) in windows.into_iter().enumerate().skip(start_window) {
             // Within the device's paint limit and any set memory budget, after an earlier window freed the cache
             let tile_limit = keeps_tiles.then(|| {
@@ -2518,7 +2530,8 @@ impl GpuCompositor {
             let input_band = input_rows(chunk, shift, reach, source_size.1);
             let tiles = match (&window, tile_limit) {
                 (CompositePaintWindow::Uniform(tiles), Some(limit)) => {
-                    let plan = PaintTileCache::plan(self.paint_tiles.as_ref(), &program.paint, *tiles, limit);
+                    let plan = if whole_set { PaintTileCache::plan_whole } else { PaintTileCache::plan };
+                    let plan = plan(self.paint_tiles.as_ref(), &program.paint, *tiles, limit);
 
                     // A window the cache cannot take uploads directly; the next one builds a cache of its size
                     if plan.is_none() {
@@ -2526,7 +2539,12 @@ impl GpuCompositor {
                     }
                     plan
                 }
-                _ => None,
+                _ => {
+                    if whole_set && viewport {
+                        self.paint_tiles = None;
+                    }
+                    None
+                }
             };
             let paint_bytes = tiles.as_ref().map_or((words * 4) as u64, PaintTilePlan::bytes);
             let bytes = paint_bytes + if banded.any() { banded.bytes(program, source_size.1, input_band) } else { 0 };
@@ -3226,7 +3244,85 @@ mod tests {
         assert!(gpu.renderer.paint_tile_buffer().is_some());
         gpu.renderer.composite_on_gpu(device, queue, 0, &whole).unwrap();
 
-        assert!(gpu.renderer.paint_tile_buffer().is_none(), "a whole-set draw ends the stroke's region");
+        // A whole-set draw keeps its tiles, in no larger a buffer than the one it would upload through
+        let words = CompositePaintWindow::covering([0, 0], [size.0, size.1], [size.0, size.1], &whole.paint).words(&whole.paint, usize::MAX).unwrap();
+        let kept = gpu.renderer.paint_tile_buffer().unwrap();
+
+        assert!(kept.size() <= (words as u64 * 4).next_power_of_two().max(tiles), "{} bytes for {words} words", kept.size());
+        gpu.renderer.release_stroke_tiles();
+
+        assert_eq!(gpu.renderer.paint_tile_buffer(), Some(kept), "the next stroke starts with them");
+    }
+
+    /// The draw that settles a stroke writes the tiles the stroke changed alone, also after a layer was added, and the
+    /// next stroke's first region writes none; every picture is the one a compositor without kept tiles draws
+    #[test]
+    fn a_whole_set_draw_and_the_next_stroke_reuse_the_kept_tiles() {
+        use crate::paint_window::TileWindow;
+        use crate::readback::Readback;
+        use texturecraft_core::Layer;
+
+        let Some(mut gpu) = Headless::for_required_tests() else { return };
+        let (device, queue) = (&gpu.device, &gpu.queue);
+        let size = (256, 256);
+        let color = Channel::BaseColor;
+        let mut project = Project::new("Settled", "builtin:plane");
+        project.texture_sets.push(TextureSet::new("Plane", 0, size.0));
+        let mut pixels = PixelStore::default();
+        let add = |project: &mut Project, pixels: &mut PixelStore, seed: u32, texels: u32| {
+            let id = project.alloc_id();
+            project.insert_layer(0, Layer::new(id, "Paint", LayerKind::Paint, &[color]), None, false).unwrap();
+            let image = pixels.layer_mut(id, color, size);
+            for (x, y) in (0..texels).flat_map(|y| (0..texels).map(move |x| (x, y))) {
+                let cover = ((x * 7 + y * 3 + seed) % 256 * 257) as u16;
+                image.set(x, y, &[cover / 2, cover / 3, cover / 4, cover]);
+            }
+            id
+        };
+        let id = add(&mut project, &mut pixels, 5, 256);
+        gpu.renderer.set_texture_sets(device, queue, &[(size, 0)], 1);
+        gpu.renderer.composite_on_gpu(device, queue, 0, &CompositeProgram::try_compile_region(&project, &pixels, 0, None).unwrap()).unwrap();
+        let output = gpu.renderer.display_textures()[0][DisplayKind::BaseColor as usize];
+        let mut kept = GpuCompositor::new(device);
+        let mut draw = |project: &Project, pixels: &PixelStore, region: Option<CompositeRegion>| {
+            let program = CompositeProgram::try_compile_region(project, pixels, 0, region).unwrap();
+            let window = TileWindow { origin: [0, 0], size: [4, 4] };
+            let plan = super::PaintTileCache::plan(kept.paint_tiles.as_ref(), &program.paint, window, u64::from(u32::MAX)).unwrap();
+            let tiles = plan.fresh.len() / (64 * 64 * 2);
+            let mut pictures = Vec::new();
+            for compositor in [&mut GpuCompositor::new(device), &mut kept] {
+                // The region's surroundings are the same in both
+                GpuCompositor::new(device)
+                    .compose(
+                        (device, queue),
+                        &CompositeProgram::try_compile_region(project, pixels, 0, None).unwrap(),
+                        (0, size, 0, None),
+                        &[output],
+                        &mut MipsDirty::Clean,
+                    )
+                    .unwrap();
+                compositor.compose((device, queue), &program, (0, size, 0, region), &[output], &mut MipsDirty::Clean).unwrap();
+                pictures.push(Readback::blocking(device, queue, output).unwrap().2);
+            }
+            kept.release_stroke_tiles();
+
+            assert!(pictures[0] == pictures[1], "{region:?}");
+            tiles
+        };
+
+        assert_eq!(draw(&project, &pixels, None), 16, "the first draw writes every tile");
+        pixels.layer_mut(id, color, size).set(100, 100, &[9000, 0, 0, 9000]);
+        let region = Some(CompositeRegion::from_pixels([64, 64], [128, 128]));
+
+        assert_eq!(draw(&project, &pixels, region), 1, "a stroke's first region writes the painted tile");
+        pixels.layer_mut(id, color, size).set(10, 200, &[0, 9000, 0, 9000]);
+
+        assert_eq!(draw(&project, &pixels, None), 1, "the settled draw writes the changed tile");
+
+        add(&mut project, &mut pixels, 90, 64);
+
+        assert_eq!(draw(&project, &pixels, None), 1, "an added layer writes its own tile");
+        assert_eq!(draw(&project, &pixels, None), 0);
     }
 
     #[test]

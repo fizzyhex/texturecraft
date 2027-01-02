@@ -133,7 +133,7 @@ pub struct SceneSync {
     keep_overview: bool,
     cleared_overviews: Vec<usize>,
     /// No stroke is active: once this frame's composites all completed, the GPU keeps no paint tiles
-    release_paint_tiles: bool,
+    release_stroke_tiles: bool,
     cpu_texture_sets: Vec<usize>,
     composites: Vec<CompositeSubmission>,
     #[cfg(not(target_arch = "wasm32"))]
@@ -345,8 +345,8 @@ impl SceneSync {
         }
 
         // A deferred final redraw resumes on a later frame with the tiles it uploaded
-        if self.release_paint_tiles && !waiting {
-            renderer.release_paint_tiles();
+        if self.release_stroke_tiles && !waiting {
+            renderer.release_stroke_tiles();
         }
         if let Some((ts, overview)) = &self.overview {
             if self.late_overview {
@@ -1449,7 +1449,7 @@ impl GpuLink {
         let interactive = (aux_map.is_some() && !gpu_quick_mask) || bake.is_some();
 
         // Release paint tiles once the material or mask view finishes its last stroke redraw
-        out.release_paint_tiles = !session.stroke_active();
+        out.release_stroke_tiles = !session.stroke_active();
         if !session.stroke_active() && std::mem::take(&mut self.layer_pixels_read) {
             session.trim_layer_pixels();
         }
@@ -2370,7 +2370,7 @@ pub(crate) mod tests {
             gpu.renderer.composite_on_gpu(&gpu.device, &gpu.queue, set, &program).unwrap();
         }
 
-        let idle = SceneSync { release_paint_tiles: true, cpu_texture_sets: vec![SET_COUNT - 1], ..Default::default() };
+        let idle = SceneSync { release_stroke_tiles: true, cpu_texture_sets: vec![SET_COUNT - 1], ..Default::default() };
         idle.apply_display(&mut gpu.renderer, &gpu.device, &gpu.queue);
         let settled_bytes = gpu.renderer.sample_composite_input_bytes();
         assert!(settled_bytes > 0);
@@ -3397,7 +3397,7 @@ pub(crate) mod tests {
             let mask = link.sync(&mut session, Some(AuxView::Mask(layer)), None, 0, 0.0);
 
             assert!(mask.composites.iter().any(|submission| submission.program.is_mask_preview()));
-            assert!(mask.release_paint_tiles, "the mask view frees the tiles of a finished stroke");
+            assert!(mask.release_stroke_tiles, "the mask view frees the tiles of a finished stroke");
             assert!(!link.display_pending(&session), "material work cannot keep the mask display pending");
         });
     }

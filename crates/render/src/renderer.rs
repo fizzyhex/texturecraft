@@ -2135,9 +2135,9 @@ impl Renderer {
     }
 
     /// Free the paint tiles the GPU kept for a stroke that has ended
-    pub fn release_paint_tiles(&mut self) {
+    pub fn release_stroke_tiles(&mut self) {
         if let Some(compositor) = &mut self.compositor {
-            self.composite_inputs_changed |= compositor.release_paint_tiles();
+            self.composite_inputs_changed |= compositor.release_stroke_tiles();
         }
     }
 
@@ -2473,9 +2473,12 @@ impl Renderer {
         let output = program.output();
         let mut retry = self.paint_retries.remove(&(ts, output)).filter(|retry| retry.matches(program));
 
-        // A whole-set material draw or a retry with smaller windows ends a stroke's moving region
-        if output == CompositeOutput::Material && (program.region.is_none() || retry.is_some()) {
-            self.release_paint_tiles();
+        // A retry with smaller windows keeps no paint tiles
+        if output == CompositeOutput::Material
+            && retry.is_some()
+            && let Some(compositor) = &mut self.compositor
+        {
+            self.composite_inputs_changed |= compositor.release_paint_tiles();
         }
         let result = self.composite_with_retry((device, queue), ts, program, &mut retry, redraw, wake);
 
