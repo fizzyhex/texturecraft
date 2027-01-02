@@ -4,12 +4,13 @@
 
 mod draw_placement;
 mod evaluation_inputs;
+mod kept_stacks;
 mod layers_at;
 mod outside;
 pub(crate) mod thumbnail;
 
 use std::borrow::Cow;
-use std::collections::{BTreeMap, HashMap, HashSet};
+use std::collections::{BTreeMap, BTreeSet, HashMap, HashSet};
 use std::sync::{Arc, Mutex, PoisonError};
 
 use rayon::prelude::*;
@@ -61,6 +62,8 @@ use crate::wear;
 use crate::wear_inputs::WearInputs;
 use draw_placement::DrawPlacement;
 use evaluation_inputs::EvaluationInputs;
+pub(crate) use kept_stacks::KeptStacks;
+use kept_stacks::{StackSlot, StackSources};
 pub use layers_at::layers_at;
 use outside::Outside;
 use texturecraft_graph::tex::Tex;
@@ -647,6 +650,46 @@ impl Field {
         Some(((y - self.y0) * self.w + (x - self.x0)) as usize)
     }
 
+    /// The tiles where `other` holds another value, the stages kept for anchors included; None when it is of another form.
+    fn changed_tiles(&self, other: &Field) -> Option<BTreeSet<(u32, u32)>> {
+        let form = |field: &Field| (field.x0, field.y0, field.w, field.h, field.comps, field.grey);
+        let stages = |field: &Field| field.anchor_stages.iter().map(|(index, _)| *index).collect::<Vec<_>>();
+        if std::ptr::eq(self, other) {
+            return Some(BTreeSet::new());
+        }
+        if form(self) != form(other) || stages(self) != stages(other) || !self.x0.is_multiple_of(TILE) || !self.y0.is_multiple_of(TILE) {
+            return None;
+        }
+
+        // Compared by their bits: a value is another one where anything computed from it could be
+        let differs = |values: std::ops::Range<usize>| match (&self.data, &other.data) {
+            (FieldData::F32(before), FieldData::F32(after)) => {
+                let bits = |data: &[f32], range| data.get(range).map(|row: &[f32]| row.iter().map(|value| value.to_bits()).collect::<Vec<_>>());
+                bits(before, values.clone()) != bits(after, values)
+            }
+            (FieldData::U16(before), FieldData::U16(after)) => before.get(values.clone()) != after.get(values),
+            _ => true,
+        };
+        let (width, comps) = (self.w as usize, self.comps);
+        let mut changed: BTreeSet<(u32, u32)> = (0..self.h.div_ceil(TILE))
+            .flat_map(|tile_y| (0..self.w.div_ceil(TILE)).map(move |tile_x| (tile_x, tile_y)))
+            .collect::<Vec<_>>()
+            .into_par_iter()
+            .filter(|&(tile_x, tile_y)| {
+                let columns = tile_x * TILE..((tile_x + 1) * TILE).min(self.w);
+                (tile_y * TILE..((tile_y + 1) * TILE).min(self.h)).any(|y| {
+                    let row = y as usize * width;
+                    differs((row + columns.start as usize) * comps..(row + columns.end as usize) * comps)
+                })
+            })
+            .map(|(tile_x, tile_y)| (self.x0 / TILE + tile_x, self.y0 / TILE + tile_y))
+            .collect();
+        for ((_, before), (_, after)) in self.anchor_stages.iter().zip(&other.anchor_stages) {
+            changed.extend(before.changed_tiles(after)?);
+        }
+        Some(changed)
+    }
+
     /// The texel's `comps` values (zeros past them).
     fn get(&self, x: u32, y: u32) -> Option<[f32; 4]> {
         let i = self.index(x, y)? * self.comps;
@@ -663,7 +706,7 @@ impl Field {
 }
 
 /// A layer's mask or content channel field, filtered under the folders' Scale and Rotation (as bits) its traversal lays on its fills
-#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
+#[derive(Clone, Copy, Debug, PartialEq, Eq, PartialOrd, Ord, Hash)]
 pub enum FieldKey {
     Mask(LayerId, [u32; 2]),
     Content(LayerId, Channel, [u32; 2]),
@@ -2047,7 +2090,7 @@ fn field(
 }
 
 /// The layer a field belongs to.
-fn field_layer(key: &FieldKey) -> LayerId {
+pub(crate) fn field_layer(key: &FieldKey) -> LayerId {
     match key {
         FieldKey::Mask(id, _) | FieldKey::Content(id, ..) | FieldKey::InstanceMask(id, ..) | FieldKey::InstanceContent(id, ..) => *id,
     }
@@ -2545,6 +2588,12 @@ fn filter_region(
 /// A region's stack values, whether each texel was evaluated, and the anchor values asked for (see [`stack_region`]).
 type StackRegion = (Vec<f32>, Vec<f32>, Vec<Vec<[f32; 3]>>);
 
+/// Stacks evaluated before, and the tiles where they are not the ones asked for now: only those are evaluated.
+type Outdated<'a> = (&'a [Arc<StackRegion>], &'a BTreeSet<(u32, u32)>);
+
+/// [`Outdated`] as [`KeptStacks`] gives it.
+type KeptOutdated = (Vec<Arc<StackRegion>>, BTreeSet<(u32, u32)>);
+
 /// One texel of a region: its position, its stack value and the anchor values recorded below it.
 type RegionTexel = (u32, u32, [f32; 4], Vec<[f32; 3]>);
 
@@ -2563,6 +2612,7 @@ fn stack_region(
     (region_x, region_y, width, height): (u32, u32, u32, u32),
     start: Option<(usize, &Field)>,
     asked: &[(LayerId, Channel)],
+    outdated: Option<Outdated>,
 ) -> StackRegion {
     let components = match job {
         Job::Mask(_) => 1,
@@ -2583,8 +2633,8 @@ fn stack_region(
 
     // Evaluate the stack up to the filter, tile by tile (content premultiplied by coverage)
     let (region_right, region_bottom) = (region_x + width, region_y + height);
-    let region_tiles: Vec<(u32, u32)> =
-        (region_y / TILE..region_bottom.div_ceil(TILE)).flat_map(|y| (region_x / TILE..region_right.div_ceil(TILE)).map(move |x| (x, y))).collect();
+    let region_tiles = (region_y / TILE..region_bottom.div_ceil(TILE)).flat_map(|y| (region_x / TILE..region_right.div_ceil(TILE)).map(move |x| (x, y)));
+    let region_tiles: Vec<(u32, u32)> = region_tiles.filter(|tile| outdated.is_none_or(|(_, tiles)| tiles.contains(tile))).collect();
     let parts: Vec<Vec<RegionTexel>> = region_tiles
         .par_iter()
         .map(|&(tile_x, tile_y)| {
@@ -2636,9 +2686,13 @@ fn stack_region(
 
     // Scatter into the region
     let texel_count = (width * height) as usize;
-    let mut stack_values = vec![0.0f32; texel_count * components];
-    let mut cover = vec![0.0f32; texel_count];
-    let mut recorded: Vec<Vec<[f32; 3]>> = asked.iter().map(|(_, channel)| vec![channel.default_value(); texel_count]).collect();
+    let (mut stack_values, mut cover, mut recorded) = match outdated.and_then(|(before, _)| before.first()) {
+        Some(before) => StackRegion::clone(before),
+        None => {
+            let recorded = asked.iter().map(|(_, channel)| vec![channel.default_value(); texel_count]).collect();
+            (vec![0.0f32; texel_count * components], vec![0.0f32; texel_count], recorded)
+        }
+    };
     for (x, y, value, values) in parts.iter().flatten() {
         let texel = ((y - region_y) * width + (x - region_x)) as usize;
         if let (Some(covered), Some(pixel)) = (cover.get_mut(texel), stack_values.get_mut(texel * components..(texel + 1) * components)) {
@@ -2690,7 +2744,7 @@ fn batched_stack_region(
     channel: Channel,
     index: usize,
     region: (u32, u32, u32, u32),
-) -> (StackRegion, Vec<Channel>) {
+) -> (Arc<StackRegion>, Vec<Channel>) {
     let key = |channel| StackBatchKey::new(below, (id, place), index, region, channel);
     if let Some(kept) = inputs.stack_batches.lock().unwrap_or_else(PoisonError::into_inner).remove(&key(channel)) {
         return (kept, Vec::new());
@@ -2698,10 +2752,10 @@ fn batched_stack_region(
 
     let mut batch = stack_batch(inputs, channels, below, (id, place), channel, region);
     if batch.len() < 2 {
-        return (stack_region(inputs, channels, below, (id, place), Job::Content(channel), index, region, None, &[]), Vec::new());
+        return (content_stacks(inputs, channels, below, (id, place), &batch, index, region, &[]).pop().unwrap_or_default(), Vec::new());
     }
 
-    let mut regions = stack_regions(inputs, channels, below, (id, place), &batch, index, region).into_iter();
+    let mut regions = content_stacks(inputs, channels, below, (id, place), &batch, index, region, &[]).into_iter();
     let own = regions.next().unwrap_or_default();
     batch.remove(0);
     let mut kept = inputs.stack_batches.lock().unwrap_or_else(PoisonError::into_inner);
@@ -2709,6 +2763,46 @@ fn batched_stack_region(
         kept.insert(key(*channel), region);
     }
     (own, batch)
+}
+
+/// [`stack_region`] of the content of layer `id` on each of `batch` (more than one: [`stack_regions`], with nothing
+/// `asked`), up to its first filter. In a preparation, a stack kept of one before is taken, and only the tiles where what
+/// it was evaluated from changed are evaluated again ([`KeptStacks`]).
+#[allow(clippy::too_many_arguments)]
+fn content_stacks(
+    inputs: &EvaluationInputs,
+    channels: &[Channel],
+    below: &Fields,
+    (id, place): (LayerId, DrawPlacement),
+    batch: &[Channel],
+    index: usize,
+    region: (u32, u32, u32, u32),
+    asked: &[(LayerId, Channel)],
+) -> Vec<Arc<StackRegion>> {
+    let evaluate = |outdated: Option<Outdated>| -> Vec<Arc<StackRegion>> {
+        let stacks = match batch {
+            [channel] => vec![stack_region(inputs, channels, below, (id, place), Job::Content(*channel), index, region, None, asked, outdated)],
+            _ => stack_regions(inputs, channels, below, (id, place), batch, index, region, outdated),
+        };
+        stacks.into_iter().map(Arc::new).collect()
+    };
+
+    // An instanced draw reads other layers than its first draw
+    let Some(kept) = inputs.kept_stacks.as_ref().filter(|_| place.instance == 0) else { return evaluate(None) };
+    let reads_below = batch.iter().any(|channel| reads_stack_below(inputs, id, Job::Content(*channel)));
+    let Some(sources) = StackSources::of(inputs, id, reads_below, below) else { return evaluate(None) };
+    let offset = [place.offset.scale.to_bits(), place.offset.rotation.to_bits()];
+    let slots: Vec<_> = batch.iter().map(|&channel| StackSlot { id, offset, index, region, channel, asked: asked.to_vec() }).collect();
+    let before = kept.lock().unwrap_or_else(PoisonError::into_inner).outdated(&slots, &sources);
+    let stacks = match &before {
+        Some((stacks, tiles)) if tiles.is_empty() => stacks.clone(),
+        Some((stacks, tiles)) => evaluate(Some((stacks, tiles))),
+        None => evaluate(None),
+    };
+    if !inputs.graphs.is_cancelled() && sources.hold(inputs) {
+        kept.lock().unwrap_or_else(PoisonError::into_inner).keep(slots, sources, &stacks);
+    }
+    stacks
 }
 
 /// The channels [`batched_stack_region`] evaluates with `channel` (first): layer `id`'s channels after it in the order
@@ -2773,6 +2867,7 @@ pub(super) type GraphRegion = Option<(Vec<f32>, bool)>;
 /// [`stack_region`] of the content of each of `batch` (channels of layer `id`, none started from a field or asked for
 /// anchors) evaluated together: each texel evaluates the stack below the layer once, on every channel they read, and
 /// the layer's content on each channel over it.
+#[allow(clippy::too_many_arguments)]
 fn stack_regions(
     inputs: &EvaluationInputs,
     channels: &[Channel],
@@ -2781,6 +2876,7 @@ fn stack_regions(
     batch: &[Channel],
     index: usize,
     (region_x, region_y, width, height): (u32, u32, u32, u32),
+    outdated: Option<Outdated>,
 ) -> Vec<StackRegion> {
     let draw = (id, place.instance);
     let from_below =
@@ -2798,8 +2894,10 @@ fn stack_regions(
     // Each tile row writes its own rows of every channel, its tiles evaluated in parallel
     let texel_count = width as usize * height as usize;
     let band = TILE as usize * width as usize;
-    let mut values: Vec<Vec<f32>> = batch.iter().map(|_| vec![0.0f32; texel_count * 4]).collect();
-    let mut cover = vec![0.0f32; texel_count];
+    let (mut values, mut cover): (Vec<Vec<f32>>, Vec<f32>) = match outdated {
+        Some((before, _)) => (before.iter().map(|stack| stack.0.clone()).collect(), before.first().map(|stack| stack.1.clone()).unwrap_or_default()),
+        None => (batch.iter().map(|_| vec![0.0f32; texel_count * 4]).collect(), vec![0.0f32; texel_count]),
+    };
     let mut rows: Vec<RowSlices> = cover.chunks_mut(band).enumerate().map(|(row, cover)| (row, cover, Vec::new())).collect();
     for channel_values in &mut values {
         for (row, chunk) in rows.iter_mut().zip(channel_values.chunks_mut(band * 4)) {
@@ -2811,6 +2909,7 @@ fn stack_regions(
         let tile_y = region_y / TILE + row as u32;
         let tiles: Vec<TileValues> = (region_x / TILE..region_right.div_ceil(TILE))
             .into_par_iter()
+            .filter(|&tile_x| outdated.is_none_or(|(_, tiles)| tiles.contains(&(tile_x, tile_y))))
             .map(|tile_x| {
                 let full = below_plan(inputs, draw, &below_channels, (tile_x, tile_y), Some(below), from_below);
                 let preview_tile = inputs.preview.and_then(|preview| preview.alpha.tile(tile_x, tile_y));
@@ -3124,10 +3223,12 @@ fn graph_region(
         (emit.line)(format!("Preparing {w}×{h} stack inputs for graph {:?} ({})", graphs::trace_name(&graph.name), own.map_or("mask", Channel::label)));
     }
     let comps = if own.is_some() { 4 } else { 1 };
-    let over_stack = |(orig, cover, mut recorded): StackRegion| {
+    let over_stack = |stack: Arc<StackRegion>| {
+        let (orig, cover, recorded) = &*stack;
+        let mut recorded = recorded.clone();
         // the graph reads the stack outside the UV islands too, where the reference app's stack holds values: there it
         // reads the nearest island texel's, not empty
-        let outside = outside_of(inp, &cover, (rx0, ry0, w, h));
+        let outside = outside_of(inp, cover, (rx0, ry0, w, h));
         // tangent space normals stay on their side of a seam
         let across = own != Some(Channel::Normal);
         let given_orig = match job {
@@ -3136,11 +3237,11 @@ fn graph_region(
             // along an island's border keeps it strongest at the border, as the reference does (measured on one project's
             // scleras, whose gradient is such a line blurred), not fading into an empty outside
             Job::Mask(mask) if !outside.is_empty() && inp.project.rules.blend.is_measured() => {
-                let mut given = outside.filled(&orig, comps, true);
+                let mut given = outside.filled(orig, comps, true);
                 mask_outside(inp, channels, below, (id, place), mask, index, (rx0, ry0, w, h), start, &outside, &mut given);
                 given
             }
-            _ => outside.filled(&orig, comps, across),
+            _ => outside.filled(orig, comps, across),
         };
         for image in &mut recorded {
             *image = outside.filled(image.as_flattened(), 3, across).as_chunks().0.to_vec();
@@ -3162,8 +3263,8 @@ fn graph_region(
                 && own.is_some()
                 && !others.contains_key(c)
             {
-                let (values, _, _) = stack_region(inp, channels, below, (id, place), Job::Content(*c), index, (rx0, ry0, w, h), None, &[]);
-                others.insert(*c, outside.filled(&values, 4, *c != Channel::Normal));
+                let stack = content_stacks(inp, channels, below, (id, place), &[*c], index, (rx0, ry0, w, h), &[]).pop().unwrap_or_default();
+                others.insert(*c, outside.filled(&stack.0, 4, *c != Channel::Normal));
             }
         }
         let to_size = |t: Tex| if (t.w, t.h) == (across, down) { t } else { Tex::from_fn(across, down, |u, v| t.sample(u, v)) };
@@ -3269,20 +3370,20 @@ fn graph_region(
         };
         // a cook that failed now (none, or the one the use read last) may be found later: not kept for other blocks
         let exact = !inp.graphs.has_problem(&use_);
-        let Some(cooked) = cooked else { return Some((orig, exact)) };
+        let Some(cooked) = cooked else { return Some((orig.clone(), exact)) };
         // The effect's blend on the channel it runs on (a mask's shared one)
         let blend = effect.applied_blend(own);
         let opacity = blend.opacity.clamp(0.0, 1.0);
         let mut data = orig.clone();
         match own {
             None => {
-                let Some(plane) = cooked.output(graph.output.as_deref()) else { return Some((orig, exact)) };
+                let Some(plane) = cooked.output(graph.output.as_deref()) else { return Some((orig.clone(), exact)) };
                 for i in 0..n {
                     if cover.get(i).copied().unwrap_or(0.0) <= 0.0 {
                         continue;
                     }
                     let (x, y) = (rx0 + i as u32 % w, ry0 + i as u32 / w);
-                    let m = at(&orig, i, 0);
+                    let m = at(orig, i, 0);
                     let g = graphs::at_texel(plane, x, y, size)[0];
                     if let Some(slot) = data.get_mut(i) {
                         *slot = m + (inp.project.rules.blend.blended1(blend.mode, m, g, true) - m) * opacity;
@@ -3291,8 +3392,8 @@ fn graph_region(
             }
             Some(c) => {
                 // a filter naming outputs for other channels leaves this one as it is
-                let Some(output) = graph.output_for(c) else { return Some((orig, exact)) };
-                let Some(plane) = cooked.output(output) else { return Some((orig, exact)) };
+                let Some(output) = graph.output_for(c) else { return Some((orig.clone(), exact)) };
+                let Some(plane) = cooked.output(output) else { return Some((orig.clone(), exact)) };
                 let linear = cooked.is_linear(output);
                 let alpha_plane = graph.output_alphas.get(&c).and_then(|a| cooked.output(Some(a)));
                 let cover_rule = Cover::of(graph, c, output.or_else(|| cooked.outputs.keys().next().map(String::as_str)));
@@ -3302,8 +3403,8 @@ fn graph_region(
                         continue;
                     }
                     let (x, y) = (rx0 + i as u32 % w, ry0 + i as u32 / w);
-                    let cov = at(&orig, i, 3);
-                    let v_in = if cov > 0.0 { [at(&orig, i, 0) / cov, at(&orig, i, 1) / cov, at(&orig, i, 2) / cov] } else { [0.0; 3] };
+                    let cov = at(orig, i, 3);
+                    let v_in = if cov > 0.0 { [at(orig, i, 0) / cov, at(orig, i, 1) / cov, at(orig, i, 2) / cov] } else { [0.0; 3] };
                     let g = graphs::at_texel(plane, x, y, size);
                     let a = match cover_rule {
                         Cover::Alpha => alpha_plane.map_or(1.0, |p| graphs::at_texel(p, x, y, size)[0].clamp(0.0, 1.0)),
@@ -3328,7 +3429,12 @@ fn graph_region(
         Some((data, exact))
     };
     let Some(channel) = batched else {
-        return over_stack(stack_region(inp, channels, below, (id, place), job, index, region, start, &anchors));
+        let kept = match job {
+            Job::Content(channel) if start.is_none() => content_stacks(inp, channels, below, (id, place), &[channel], index, region, &anchors).pop(),
+            _ => None,
+        };
+        let stack = kept.unwrap_or_else(|| Arc::new(stack_region(inp, channels, below, (id, place), job, index, region, start, &anchors, None)));
+        return over_stack(stack);
     };
     let (stack, others) = batched_stack_region(inp, channels, below, (id, place), channel, index, region);
     if others.is_empty() {
@@ -3710,12 +3816,17 @@ pub fn neighbourhood_fields(inputs: &Inputs, channels: &[Channel], tiles: &[(u32
 }
 
 /// [`neighbourhood_fields`], those that cover the whole set taken from `cache` or kept in it.
-fn neighbourhood_fields_in(inputs: &Inputs, channels: &[Channel], tiles: &[(u32, u32)], cache: Option<&mut SetFieldCache>) -> Fields {
+fn neighbourhood_fields_in(inputs: &Inputs, channels: &[Channel], tiles: &[(u32, u32)], mut cache: Option<&mut SetFieldCache>) -> Fields {
     let projectors = ProjectorDepthCache::default();
     let mut inputs = EvaluationInputs::new(inputs, &projectors);
     prepare_generators(&mut inputs, None);
+    inputs.kept_stacks = cache.as_deref_mut().and_then(SetFieldCache::take_stacks).map(Mutex::new);
     let stack = inputs.project.texture_set(inputs.ts).map(|s| s.stack.as_slice()).unwrap_or_default();
-    fields_of(&inputs, &evaluation_channels(&inputs, channels.to_vec()), (stack, ContentsOffset::NONE), tiles, cache)
+    let fields = fields_of(&inputs, &evaluation_channels(&inputs, channels.to_vec()), (stack, ContentsOffset::NONE), tiles, cache.as_deref_mut());
+    if let (Some(cache), Some(stacks)) = (cache, inputs.kept_stacks.take()) {
+        cache.put_stacks(stacks.into_inner().unwrap_or_else(PoisonError::into_inner));
+    }
+    fields
 }
 
 fn evaluation_fields(inp: &EvaluationInputs, channels: &[Channel], tiles: &[(u32, u32)]) -> Fields {
@@ -8950,6 +9061,319 @@ mod tests {
         p.assert_as_uncached(&pass, "evicted");
     }
 
+    /// A 4 × 4 tile set whose layers carry paint across tiles and channels, under graphs that read the stack
+    struct Painted {
+        f: Fixture,
+        mesh: Arc<Mesh>,
+        gbuf: Arc<UvGBuffer>,
+        texts: GraphStore,
+        kept: crate::PreparedFields,
+        /// What strokes paint: a layer's base colour and roughness, or a mask's paint (one value)
+        targets: Vec<(LayerId, Option<Channel>)>,
+    }
+
+    const PAINTED_SIDE: u32 = 4 * TILE;
+
+    impl Painted {
+        fn new() -> Painted {
+            let mut texts = GraphStore::default();
+            let blur = texts.add_text("format 3\nsize 64\nnode 1 input idx=0\nnode 2 box_blur in=@1 intensity=8\noutput out 2\n");
+            let mixed = texts
+                .add_text("format 3\nsize 64\nnode 1 input idx=0\nnode 2 input idx=1\nnode 3 input idx=2\nnode 4 blend fg=@1 bg=@2 opacity=0.5\nnode 5 blend fg=@4 bg=@3 opacity=0.5\noutput out 5\n");
+            let mut f = fixture();
+            f.project.rules.blend = BlendRules::Measured;
+            f.project.texture_sets[0] = TextureSet::new("Plane", 0, PAINTED_SIDE);
+            f.gbuf = UvGBuffer::new(&f.mesh, 0, PAINTED_SIDE, PAINTED_SIDE).unwrap();
+            let both = [Channel::BaseColor, Channel::Roughness];
+            let layer = |f: &mut Fixture, kind: LayerKind| {
+                let id = f.project.alloc_id();
+                f.project.insert_layer(0, Layer::new(id, "Layer", kind, &both), None, false).unwrap()
+            };
+            let mut targets = Vec::new();
+
+            // Paint, blurred, with an anchor point above the blur
+            let low = layer(&mut f, LayerKind::Paint);
+            targets.extend(both.map(|channel| (low, Some(channel))));
+            content_fx(&mut f, low, EffectKind::Filter(Filter::Blur { radius: 128.0, wrap: false }));
+            let anchor = content_fx(&mut f, low, EffectKind::Anchor);
+
+            // A fill through a painted mask, blurred past the tile's border
+            let fill = fill_layer(&mut f.project, [0.1, 0.6, 0.3], 0.7);
+            let painted = f.project.alloc_id();
+            let blurred = Effect::new(f.project.alloc_id(), EffectKind::Filter(Filter::Blur { radius: 256.0, wrap: true }));
+            let effects = vec![Effect::new(painted, EffectKind::Paint), blurred];
+            f.project.layer_mut(fill).unwrap().mask = Some(Mask { effects, ..Mask::new(MaskBackground::Black) });
+            targets.push((painted, None));
+
+            let filter = |f: &mut Fixture, graph: GraphRef| {
+                let id = layer(f, LayerKind::Paint);
+                for channel in both {
+                    f.project.layer_mut(id).unwrap().channels.insert(channel, ChannelBlend { mode: BlendMode::Passthrough, opacity: 1.0 });
+                }
+                content_fx(f, id, EffectKind::Graph { graph, projection: Projection::default() });
+            };
+            let blurs = |blur: &String| {
+                let mut graph = GraphRef::new(blur.clone(), "blur");
+                graph.inputs.insert(0, GraphInput::Stack { channel: None });
+                graph
+            };
+            filter(&mut f, blurs(&blur));
+
+            // A fill showing what the anchor point recorded, half over the graph's result
+            let reader = f.project.alloc_id();
+            let mut shown = Fill::default();
+            shown.sources.insert(Channel::BaseColor, Source::Anchor { anchor, channel: Channel::Roughness, ramp: Vec::new() });
+            f.project.insert_layer(0, Layer::new(reader, "Reader", LayerKind::Fill(shown), &[Channel::BaseColor]), None, false).unwrap();
+            f.project.layer_mut(reader).unwrap().channels.insert(Channel::BaseColor, ChannelBlend { mode: BlendMode::Normal, opacity: 0.5 });
+
+            let middle = layer(&mut f, LayerKind::Paint);
+            targets.extend(both.map(|channel| (middle, Some(channel))));
+
+            // A graph reading its own channel, another one and the anchor point
+            let mut reads = GraphRef::new(mixed, "mixed");
+            reads.inputs.insert(0, GraphInput::Stack { channel: None });
+            reads.inputs.insert(1, GraphInput::Stack { channel: Some(Channel::Roughness) });
+            reads.inputs.insert(2, GraphInput::Anchor { anchor, channel: Some(Channel::BaseColor), levels: None });
+            filter(&mut f, reads);
+            filter(&mut f, blurs(&blur));
+            let top = layer(&mut f, LayerKind::Paint);
+            targets.extend(both.map(|channel| (top, Some(channel))));
+
+            let (mesh, gbuf) = (Arc::new(f.mesh.clone()), Arc::new(f.gbuf.clone()));
+            Painted { f, mesh, gbuf, texts, kept: crate::PreparedFields::default(), targets }
+        }
+
+        fn dab(&mut self, (id, channel): (LayerId, Option<Channel>), (x0, y0): (u32, u32), side: u32, value: f32) {
+            let comps = if channel.is_some() { 4 } else { 2 };
+            let empty = || TileImage::new(PAINTED_SIDE, PAINTED_SIDE, comps);
+            let image = match channel {
+                Some(channel) => self.f.pixels.layers.entry((id, channel)).or_insert_with(empty),
+                None => self.f.pixels.masks.entry(id).or_insert_with(empty),
+            };
+            let texel = [to_u16(value), to_u16(1.0 - value), to_u16(value * value), to_u16(0.8)];
+            let texel = if channel.is_some() { &texel[..] } else { &[texel[0], texel[3]][..] };
+            for (y, x) in (y0..(y0 + side).min(PAINTED_SIDE)).flat_map(|y| (x0..(x0 + side).min(PAINTED_SIDE)).map(move |x| (y, x))) {
+                image.set(x, y, texel);
+            }
+        }
+
+        fn store(&self) -> GraphStore {
+            GraphStore { texts: self.texts.texts.clone(), ..GraphStore::default() }
+        }
+
+        /// The cooks of a preparation with what the ones before kept, and of one that kept nothing
+        fn stores(&mut self) -> (GraphStore, GraphStore) {
+            let images = ImageStore::default();
+            let (store, fresh) = (self.store(), self.store());
+            let inputs = |graphs| Inputs { mesh: &self.mesh, gbuf: &self.gbuf, graphs, ..inputs(&self.f, &images, None) };
+            self.kept.prepare(&inputs(&store), &self.mesh, &self.gbuf);
+            prepare_texture_set_graphs(&inputs(&fresh));
+            (store, fresh)
+        }
+
+        /// Prepares, and checks it against a preparation that kept nothing: the graphs are given the same images to the bit
+        /// (a cook's key covers them) and give the same. Returns the tiles evaluated of each stack that was kept.
+        fn prepare(&mut self, what: &str) -> Vec<BTreeSet<(u32, u32)>> {
+            let (store, fresh) = self.stores();
+            assert!(fresh.problems().is_empty() && store.problems().is_empty(), "{what}: {:?}", fresh.problems());
+            assert!(!fresh.uses().is_empty(), "{what}");
+            assert_eq!(store.uses(), fresh.uses(), "{what}: the graphs read the same");
+            for key in fresh.uses().values() {
+                assert_eq!(store.resident_cook(key).unwrap().outputs, fresh.resident_cook(key).unwrap().outputs, "{what}");
+            }
+            std::mem::take(&mut self.kept.fields_mut().stacks_mut().updated)
+        }
+    }
+
+    #[test]
+    fn a_stroke_evaluates_only_the_tiles_it_reaches_of_the_stack_a_graph_reads() {
+        let mut p = Painted::new();
+        let targets = p.targets.clone();
+        for (n, target) in targets.iter().enumerate() {
+            p.dab(*target, (20 + 30 * n as u32, 40), 40, 0.1 * n as f32 + 0.2);
+        }
+        assert!(p.prepare("first").is_empty(), "nothing kept yet");
+        assert!(p.prepare("again").is_empty(), "the fields themselves are kept");
+
+        // Above every graph: none reads it
+        let top = targets[targets.len() - 1];
+        p.dab(top, (100, 100), 8, 0.9);
+        assert!(p.prepare("above").is_empty());
+
+        // In the corner tile of the layer between the graphs
+        let middle = targets[3];
+        p.dab(middle, (200, 200), 8, 0.9);
+        let updated = p.prepare("between");
+        assert!(!updated.is_empty());
+        assert!(updated.contains(&BTreeSet::from([(3, 3)])), "the graph right above reads the painted tile again: {updated:?}");
+
+        // Under a blur that reaches the next tiles
+        p.dab(targets[0], (2, 100), 8, 0.9);
+        let updated = p.prepare("below a blur");
+        assert!(updated.contains(&BTreeSet::from([(0, 0), (0, 1), (0, 2)])), "the blur carries it into the next tiles: {updated:?}");
+    }
+
+    #[test]
+    fn stacks_evaluated_in_part_are_those_evaluated_in_full() {
+        let mut p = Painted::new();
+        let targets = p.targets.clone();
+        let mut state = 0x2545_f491_4f6c_dd1du64;
+        let mut next = |below: u32| {
+            state ^= state << 13;
+            state ^= state >> 7;
+            state ^= state << 17;
+            (state >> 33) as u32 % below
+        };
+        let (mut undo, mut added, mut partly) = (Vec::new(), Vec::new(), 0);
+        for step in 0..96 {
+            let what = match next(16) {
+                0 if !undo.is_empty() => {
+                    // Swapped, so that a later step redoes it
+                    let at = step % 3 % undo.len();
+                    std::mem::swap(&mut p.f.pixels, &mut undo[at]);
+                    "an undo or redo"
+                }
+                1 => {
+                    let layer = p.f.project.texture_sets[0].stack[next(8) as usize % p.f.project.texture_sets[0].stack.len()];
+                    let layer = p.f.project.layer_mut(layer).unwrap();
+                    layer.channels.values_mut().for_each(|blend| blend.opacity = if blend.opacity == 1.0 { 0.6 } else { 1.0 });
+                    "an opacity"
+                }
+                2 => {
+                    let stack = &p.f.project.texture_sets[0].stack;
+                    let layer = stack[next(stack.len() as u32) as usize];
+                    let layer = p.f.project.layer_mut(layer).unwrap();
+                    layer.visible = !layer.visible;
+                    "a layer shown or hidden"
+                }
+                3 => {
+                    // an eraser empties a tile
+                    if let Some(image) = p.f.pixels.layers.values_mut().next() {
+                        image.set_tile(next(4), next(4), None);
+                    }
+                    "an erased tile"
+                }
+                4 => {
+                    let stack = &mut p.f.project.texture_sets[0].stack;
+                    let (a, b) = (next(stack.len() as u32) as usize, next(stack.len() as u32) as usize);
+                    stack.swap(a, b);
+                    "another order"
+                }
+                5 => {
+                    let id = fill_layer(&mut p.f.project, [next(100) as f32 / 100.0; 3], 0.3);
+                    let stack = &mut p.f.project.texture_sets[0].stack;
+                    stack.retain(|layer| *layer != id);
+                    stack.insert(next(stack.len() as u32) as usize, id);
+                    p.f.project.layer_mut(id).unwrap().channels.values_mut().for_each(|blend| blend.opacity = 0.3);
+                    added.push(id);
+                    "an added layer"
+                }
+                6 if !added.is_empty() => {
+                    let id = added.swap_remove(next(added.len() as u32) as usize);
+                    p.f.project.texture_sets[0].stack.retain(|layer| *layer != id);
+                    p.f.project.layers.remove(&id);
+                    "a deleted layer"
+                }
+                7 => {
+                    let layer = p.f.project.layer_mut(targets[3].0).unwrap();
+                    let modes = [BlendMode::Normal, BlendMode::Multiply, BlendMode::Lighten];
+                    let mode = modes[next(3) as usize];
+                    layer.channels.values_mut().for_each(|blend| blend.mode = mode);
+                    "a blend mode"
+                }
+                _ => {
+                    undo.insert(0, p.f.pixels.clone());
+                    for _ in 0..=next(2) {
+                        let target = targets[next(targets.len() as u32) as usize];
+                        let (at, side, value) = ((next(PAINTED_SIDE), next(PAINTED_SIDE)), 1 + next(40), next(1000) as f32 / 1000.0);
+                        p.dab(target, at, side, value);
+                    }
+                    "a stroke"
+                }
+            };
+            partly += p.prepare(&format!("step {step}: {what}")).iter().filter(|tiles| tiles.len() < 16).count();
+        }
+        assert!(partly > 20, "only {partly} stacks were evaluated in part");
+    }
+
+    #[test]
+    fn a_stack_kept_past_a_stroke_below_it_would_show() {
+        let mut p = Painted::new();
+        let target = p.targets[3];
+        p.dab(target, (20, 20), 40, 0.4);
+        p.prepare("first");
+
+        // With nothing ever found changed, the stroke is missing from what the graphs are given
+        p.kept.fields_mut().stacks_mut().blind = true;
+        p.dab(target, (200, 200), 8, 0.9);
+        let (stale, fresh) = p.stores();
+        assert_ne!(stale.uses(), fresh.uses());
+
+        // ... and with the change found it is there
+        p.kept.fields_mut().stacks_mut().blind = false;
+        p.dab(target, (100, 200), 8, 0.9);
+        p.kept.fields_mut().clear();
+        p.prepare("in full");
+        p.dab(target, (100, 100), 8, 0.9);
+        p.prepare("in part");
+    }
+
+    #[test]
+    fn kept_stacks_follow_the_resolution_and_the_project() {
+        let mut p = Painted::new();
+        let targets = p.targets.clone();
+        p.dab(targets[0], (20, 20), 90, 0.4);
+        p.prepare("first");
+
+        // Another project whose layers have the same ids, prepared in turn with the first
+        let mut other = Painted::new();
+        (other.mesh, other.gbuf) = (p.mesh.clone(), p.gbuf.clone());
+        other.dab(targets[0], (60, 100), 90, 0.8);
+        for round in 0..3 {
+            std::mem::swap(&mut p.kept, &mut other.kept);
+            other.dab(targets[3], (10 + 50 * round, 30), 20, 0.3);
+            other.prepare("the other project");
+            std::mem::swap(&mut p.kept, &mut other.kept);
+            p.dab(targets[3], (200, 10 + 50 * round), 20, 0.7);
+            p.prepare("the first project again");
+        }
+
+        // The same layers at half the resolution, and back
+        let (full, pixels) = (p.gbuf.clone(), p.f.pixels.clone());
+        for side in [PAINTED_SIDE / 2, PAINTED_SIDE] {
+            p.f.project.texture_sets[0].resolution = side;
+            p.f.gbuf = UvGBuffer::new(&p.f.mesh, 0, side, side).unwrap();
+            p.gbuf = if side == PAINTED_SIDE { full.clone() } else { Arc::new(p.f.gbuf.clone()) };
+            p.f.pixels = if side == PAINTED_SIDE { pixels.clone() } else { PixelStore::default() };
+            assert!(p.prepare(&format!("at {side}")).is_empty(), "nothing is taken from another resolution");
+        }
+        p.dab(targets[3], (10, 200), 20, 0.1);
+        p.prepare("painted again");
+    }
+
+    #[test]
+    fn kept_stacks_count_in_the_cache_and_go_before_its_fields() {
+        let mut p = Painted::new();
+        p.dab(p.targets[0], (20, 20), 90, 0.4);
+        p.prepare("first");
+        let fields = p.kept.fields_mut();
+        let (with, len) = (fields.bytes(), fields.len());
+        let stacks = fields.stacks_mut().bytes(HashSet::new());
+        assert!(stacks >= (PAINTED_SIDE * PAINTED_SIDE) as usize * 5 * size_of::<f32>(), "{stacks}");
+
+        // No room for them: the fields stay
+        fields.budget = with - 1;
+        p.dab(p.targets[6], (1, 1), 1, 0.2);
+        p.prepare("above every graph, over the budget");
+        let fields = p.kept.fields_mut();
+        assert_eq!((fields.len(), fields.stacks_mut().bytes(HashSet::new())), (len, 0));
+        assert!(fields.bytes() < with);
+
+        // The next stroke evaluates in full, and is right
+        p.dab(p.targets[3], (1, 1), 30, 0.2);
+        assert!(p.prepare("without them").is_empty());
+    }
+
     #[test]
     fn whole_set_fields_over_pixels_read_from_the_file_are_kept_across_frames() {
         // A project opened from its file holds layer pixels that read their tiles when first needed, each read a new
@@ -11467,10 +11891,10 @@ soft {soft:?}"
         assert_eq!(stack_batch(&inp, &channels, &below, (top, place), Roughness, region), [Roughness, Metallic], "not the ones before");
 
         // Bit for bit what each channel evaluated alone gives, the stack below read on each
-        let together = stack_regions(&inp, &channels, &below, (top, place), &batch, 1, region);
+        let together = stack_regions(&inp, &channels, &below, (top, place), &batch, 1, region, None);
         assert_eq!(together.len(), batch.len());
         for (channel, (values, cover, recorded)) in batch.iter().zip(&together) {
-            let (alone, alone_cover, _) = stack_region(&inp, &channels, &below, (top, place), Job::Content(*channel), 1, region, None, &[]);
+            let (alone, alone_cover, _) = stack_region(&inp, &channels, &below, (top, place), Job::Content(*channel), 1, region, None, &[], None);
             let bits = |values: &[f32]| values.iter().map(|value| value.to_bits()).collect::<Vec<_>>();
             assert_eq!(bits(values), bits(&alone), "{channel:?}");
             assert_eq!(bits(cover), bits(&alone_cover), "{channel:?}");
@@ -11541,7 +11965,7 @@ soft {soft:?}"
                     kept = inp.graph_batches.lock().unwrap().len();
                 }
                 // the graph ran: inverted, not the stack under it
-                let (stack, _, _) = stack_region(&inp, &channels, &below, (top, place), Job::Content(channel), 1, region, None, &[]);
+                let (stack, _, _) = stack_region(&inp, &channels, &below, (top, place), Job::Content(channel), 1, region, None, &[], None);
                 assert_ne!(values, stack, "{channel:?}");
                 let distinct: std::collections::BTreeSet<u32> = values.chunks(4).map(|texel| texel[0].to_bits()).collect();
                 assert!(distinct.len() > 1, "{channel:?} reads the checker below: {distinct:?}");

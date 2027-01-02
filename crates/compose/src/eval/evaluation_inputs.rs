@@ -6,6 +6,7 @@ use texturecraft_core::{Channel, FillSymmetry, Filter, GraphRef, LayerId, Prepar
 use texturecraft_geom::glam::Vec2;
 
 use super::Inputs;
+use super::kept_stacks::KeptStacks;
 use super::outside::Outside;
 use crate::ProjectorDepthCache;
 use crate::environment_sh::EnvironmentSh;
@@ -38,9 +39,11 @@ pub(super) struct EvaluationInputs<'a> {
     session_stack: bool,
     /// The stacks under a graph filter evaluated with an earlier channel of the same layer, kept for the channels still to
     /// come ([`super::batched_stack_region`])
-    pub(super) stack_batches: Mutex<HashMap<super::StackBatchKey, super::StackRegion>>,
+    pub(super) stack_batches: Mutex<HashMap<super::StackBatchKey, Arc<super::StackRegion>>>,
     /// What a graph filter gave on those channels, cooked alongside the first ([`super::graph_region`])
     pub(super) graph_batches: Mutex<HashMap<super::StackBatchKey, super::GraphRegion>>,
+    /// The stacks under graph filters kept of the preparations before, in a preparation ([`KeptStacks`])
+    pub(super) kept_stacks: Option<Mutex<KeptStacks>>,
     /// What the texels outside the UV islands show the graphs reading the stack, with the texels evaluated it is for
     outside: Mutex<Option<(Vec<bool>, Arc<Outside>)>>,
 }
@@ -66,6 +69,7 @@ impl<'a> EvaluationInputs<'a> {
             session_stack: false,
             stack_batches: Mutex::default(),
             graph_batches: Mutex::default(),
+            kept_stacks: None,
             outside: Mutex::default(),
         }
     }

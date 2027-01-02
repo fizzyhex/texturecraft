@@ -27,7 +27,7 @@ use texturecraft_geom::NO_TRI;
 
 use crate::below::{StackKey, effect_ids};
 use crate::cache_budget::{CacheLedger, Evict, LedgerShare};
-use crate::eval::{Field, FieldKey, Inputs, PaintTarget};
+use crate::eval::{Field, FieldKey, Inputs, KeptStacks, PaintTarget, field_layer};
 use crate::field_cache_key::FieldCacheKey;
 use crate::graphs::{GraphUse, HeldCook};
 use crate::sampled_map::SampledMap;
@@ -164,7 +164,7 @@ pub(crate) type Slot = (FieldKey, usize);
 
 /// Everything a cached field reads (see the module docs).
 #[derive(Debug, PartialEq)]
-struct Key {
+pub(crate) struct Key {
     stack: Arc<StackKey>,
     rules: CompositeRules,
     /// The working atlas size: a field made at another size has other samples
@@ -172,9 +172,14 @@ struct Key {
 }
 
 impl Key {
-    fn of(inp: &Inputs, roots: Vec<LayerId>, tree: &BTreeSet<LayerId>) -> Option<Key> {
+    pub(crate) fn of(inp: &Inputs, roots: Vec<LayerId>, tree: &BTreeSet<LayerId>) -> Option<Key> {
         let stack = StackKey::of_tree(inp.project, inp.pixels, inp.baked, inp.images, inp.ts, roots, tree)?;
         Some(Key { stack: Arc::new(stack), rules: inp.project.rules, atlas: (inp.gbuf.width, inp.gbuf.height) })
+    }
+
+    /// The tiles painted between `self` and `other`; None when anything else differs.
+    pub(crate) fn changed_tiles(&self, other: &Key) -> Option<BTreeSet<(u32, u32)>> {
+        (self.rules == other.rules && self.atlas == other.atlas).then(|| self.stack.changed_tiles(&other.stack))?
     }
 }
 
@@ -220,6 +225,8 @@ pub struct SetFieldCache {
     /// The passes prepare the graphs' cooks for a reader of their own (the GPU planner): each field is kept with its
     /// graph's cook, and taking it puts that cook back into the store as the one its use reads.
     preparing: bool,
+    /// The stacks the kept fields' graphs were given, of which an edit's preparation evaluates the changed tiles only.
+    stacks: KeptStacks,
     /// Fields taken from the cache instead of computed, since it was made.
     reused: u64,
     /// The whole stack's key for this composite, when the caller built it already (see [`SetFieldCache::begin`]).
@@ -245,6 +252,7 @@ impl Default for SetFieldCache {
             confirmed: HashSet::new(),
             single: false,
             preparing: false,
+            stacks: KeptStacks::default(),
             reused: 0,
             stack_key: None,
         }
@@ -265,6 +273,20 @@ impl SetFieldCache {
     /// Whether the pass is a preparation nothing waits for any more: its results are not read.
     pub(crate) fn abandoned(&self, inp: &Inputs) -> bool {
         self.preparing && inp.graphs.is_cancelled()
+    }
+
+    /// The stacks kept for this pass, when it is a preparation ([`SetFieldCache::put_stacks`] takes them back).
+    pub(crate) fn take_stacks(&mut self) -> Option<KeptStacks> {
+        self.preparing.then(|| std::mem::take(&mut self.stacks))
+    }
+
+    #[cfg(test)]
+    pub(crate) fn stacks_mut(&mut self) -> &mut KeptStacks {
+        &mut self.stacks
+    }
+
+    pub(crate) fn put_stacks(&mut self, stacks: KeptStacks) {
+        self.stacks = stacks;
     }
 
     /// Whether the cache ledger evicted the fields, which go at the next use.
@@ -304,6 +326,7 @@ impl SetFieldCache {
 
     pub fn clear(&mut self) {
         self.entries.clear();
+        self.stacks.clear();
         self.ledger.set_bytes(0);
         self.stack_key = None;
         self.bytes = 0;
@@ -342,6 +365,8 @@ impl SetFieldCache {
             });
             self.bytes = self.bytes.saturating_sub(freed);
         }
+        let layers: HashSet<LayerId> = self.entries.keys().map(|(key, _)| field_layer(key)).collect();
+        self.stacks.retain_layers(|id| layers.contains(&id));
         self.settle();
     }
 
@@ -360,7 +385,8 @@ impl SetFieldCache {
         // a cook grows by the mip levels its readers build
         if self.preparing {
             self.entries.values_mut().for_each(|e| e.bytes = e.size());
-            self.bytes = self.entries.values().map(|e| e.bytes).sum();
+            let fields = self.entries.values().map(|e| Arc::as_ptr(&e.field)).collect();
+            self.bytes = self.entries.values().map(|e| e.bytes).sum::<usize>() + self.stacks.bytes(fields);
         }
         self.trim();
         if !self.single {
@@ -379,6 +405,10 @@ impl SetFieldCache {
         if self.single || self.bytes <= self.budget {
             return;
         }
+
+        // The stacks only save part of the work on a field that changed: they go before any field
+        self.stacks.clear();
+        self.bytes = self.entries.values().map(|e| e.bytes).sum();
         let mut order: Vec<(u64, usize, Slot)> = self.entries.iter().map(|(slot, e)| (e.used, e.bytes, *slot)).collect();
         order.sort_unstable_by_key(|&(used, bytes, _)| (used, std::cmp::Reverse(bytes)));
         for (_, bytes, slot) in order {
