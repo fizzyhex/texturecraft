@@ -1749,17 +1749,43 @@ impl Session {
     /// what they read (read again, the same, when next needed).
     fn trim_set_data(&mut self, working: usize) {
         let active = self.ts();
-        let pixels = &mut self.doc.pixels;
+        let pixels = &self.doc.pixels;
         let held = pixels.layers.values().chain(pixels.masks.values()).map(|i| i.bytes()).sum::<usize>()
             + self.doc.baked.values().flat_map(|b| b.maps.values()).map(|m| m.bytes()).sum::<usize>();
         if held <= SET_DATA_BUDGET {
             return;
         }
+        self.release_pixels_outside(working, active);
+        for (_, maps) in self.doc.baked.iter_mut().filter(|(ts, _)| **ts != working && **ts != active) {
+            for map in maps.maps.values_mut() {
+                if matches!(map.as_ref(), texturecraft_compose::Texels::Lazy(_)) && map.bytes() != 0 && Arc::strong_count(map) == 1 {
+                    // The graph fingerprint can hold a weak reference to the map.
+                    Arc::make_mut(map).release();
+                }
+            }
+        }
+    }
+
+    /// The layer pixels' share of [`SET_DATA_BUDGET`] for a viewport that composites on the GPU, whose programs read
+    /// every set's layers: beyond it, those of the sets that are not active are let go.
+    pub fn trim_layer_pixels(&mut self) {
+        self.trim_layer_pixels_to(SET_DATA_BUDGET);
+    }
+
+    fn trim_layer_pixels_to(&mut self, budget: usize) {
+        let pixels = &self.doc.pixels;
+        if pixels.layers.values().chain(pixels.masks.values()).map(|image| image.bytes()).sum::<usize>() > budget {
+            self.release_pixels_outside(self.ts(), self.ts());
+        }
+    }
+
+    fn release_pixels_outside(&mut self, working: usize, active: usize) {
         let project = &self.doc.project;
         let other = |id: LayerId| {
             let owner = project.effect(id).map_or(id, |(owner, _)| owner);
             project.locate(owner).is_some_and(|(ts, _, _)| ts != working && ts != active)
         };
+        let pixels = &mut self.doc.pixels;
         for ((id, _), img) in pixels.layers.iter_mut() {
             if other(*id) {
                 img.release();
@@ -1768,14 +1794,6 @@ impl Session {
         for (id, img) in pixels.masks.iter_mut() {
             if other(*id) {
                 img.release();
-            }
-        }
-        for (_, maps) in self.doc.baked.iter_mut().filter(|(ts, _)| **ts != working && **ts != active) {
-            for map in maps.maps.values_mut() {
-                if matches!(map.as_ref(), texturecraft_compose::Texels::Lazy(_)) && map.bytes() != 0 && Arc::strong_count(map) == 1 {
-                    // The graph fingerprint can hold a weak reference to the map.
-                    Arc::make_mut(map).release();
-                }
             }
         }
     }
@@ -2355,6 +2373,37 @@ mod lookup_tests {
         session.update();
 
         assert!(Arc::ptr_eq(&built, session.caches[0].gbuf()), "updates reuse the UV raster");
+    }
+
+    /// Past the budget, the layers read from the file are let go for every set but the active one
+    #[test]
+    fn layer_pixels_over_the_budget_stay_only_for_the_active_set() {
+        use texturecraft_core::{Layer, LayerKind, TextureSet};
+        use texturecraft_texel::TileImage;
+
+        let mut session = Session::new_project("Sets", texturecraft_geom::primitives::plane(1.0, 1), "builtin:plane", None, 128).unwrap();
+        let project = &mut session.doc.project;
+        project.texture_sets.push(TextureSet::new("Other", 1, 64));
+        let keys = [0, 1].map(|ts| {
+            let id = project.alloc_id();
+            project.insert_layer(ts, Layer::new(id, "Paint", LayerKind::Paint, &[Channel::BaseColor]), None, false).unwrap();
+            (id, Channel::BaseColor)
+        });
+        for key in keys {
+            let image = TileImage::lazy(64, 64, 4, 1, Arc::new(|| Some(vec![Some(Arc::new(vec![9; 64 * 64 * 4]))])));
+
+            assert_eq!(image.get(0, 0), [9; 4]);
+            session.doc.pixels.layers.insert(key, image);
+        }
+        let loaded = |session: &Session| keys.map(|key| session.doc.pixels.layers[&key].is_loaded());
+
+        session.trim_layer_pixels();
+
+        assert_eq!(loaded(&session), [true, true], "within the budget");
+        session.trim_layer_pixels_to(64 * 64 * 4 * 2);
+
+        assert_eq!(loaded(&session), [true, false]);
+        assert_eq!(session.doc.pixels.layers[&keys[1]].get(0, 0), [9; 4], "read again when needed");
     }
 }
 

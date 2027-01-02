@@ -3328,6 +3328,65 @@ mod tests {
         assert_eq!(refused, MATERIAL_CACHE_BUDGET_BUSY, "working memory can clear before the next attempt");
     }
 
+    /// A stroke compiles a program for each redraw: the layers of an opened file are read for the first one alone, and
+    /// their tiles stay on the device for the next
+    #[test]
+    fn stroke_redraws_read_a_files_layers_once() {
+        use crate::readback::Readback;
+        use std::sync::atomic::{AtomicUsize, Ordering};
+        use texturecraft_core::Layer;
+
+        let Some(mut gpu) = Headless::for_required_tests() else { return };
+        let (device, queue) = (&gpu.device, &gpu.queue);
+        let size = (128, 128);
+        let color = Channel::BaseColor;
+        let mut project = Project::new("Opened", "builtin:plane");
+        project.texture_sets.push(TextureSet::new("Plane", 0, size.0));
+        let layer = project.alloc_id();
+        project.insert_layer(0, Layer::new(layer, "Paint", LayerKind::Paint, &[color]), None, false).unwrap();
+        let mut image = TileImage::new(size.0, size.1, 4);
+        for (x, y) in (0..size.1).flat_map(|y| (0..size.0).map(move |x| (x, y))) {
+            image.set(x, y, &[(x * 400) as u16, (y * 400) as u16, 9000, u16::MAX]);
+        }
+        let tiles: Vec<_> = (0..4).map(|tile| image.tile(tile % 2, tile / 2).unwrap().to_vec()).collect();
+        let reads = Arc::new(AtomicUsize::new(0));
+        let counter = reads.clone();
+        let read = move || {
+            counter.fetch_add(1, Ordering::Relaxed);
+            Some(tiles.iter().map(|tile| Some(Arc::new(tile.clone()))).collect())
+        };
+        let store = |image: TileImage| {
+            let mut pixels = PixelStore::default();
+            pixels.layers.insert((layer, color), image);
+            pixels
+        };
+        let (held, opened) = (store(image), store(TileImage::lazy(size.0, size.1, 4, 4, Arc::new(read))));
+        let program = |pixels: &PixelStore| {
+            let region = CompositeRegion::from_pixels([16, 16], [112, 100]);
+            CompositeProgram::try_compile_region(&project, pixels, 0, Some(region)).unwrap()
+        };
+        gpu.renderer.set_texture_sets(device, queue, &[(size, 0)], 1);
+        gpu.renderer.composite_on_gpu(device, queue, 0, &CompositeProgram::try_compile_region(&project, &held, 0, None).unwrap()).unwrap();
+        let output = gpu.renderer.display_textures()[0][DisplayKind::BaseColor as usize];
+        let compose = |compositor: &mut GpuCompositor, pixels: &PixelStore| {
+            let program = program(pixels);
+            compositor.compose((device, queue), &program, (0, size, 0, program.region), &[output], &mut MipsDirty::Clean).unwrap();
+            Readback::blocking(device, queue, output).unwrap().2
+        };
+        let expected = compose(&mut GpuCompositor::new(device), &held);
+        let mut compositor = GpuCompositor::new(device);
+
+        for redraw in 0..3 {
+            assert!(compose(&mut compositor, &opened) == expected, "redraw {redraw}");
+            assert_eq!(reads.load(Ordering::Relaxed), 1, "redraw {redraw}");
+        }
+        let again = program(&opened);
+        let window = crate::paint_window::TileWindow { origin: [0, 0], size: [2, 2] };
+        let plan = super::PaintTileCache::plan(compositor.paint_tiles.as_ref(), &again.paint, window, u64::from(u32::MAX)).unwrap();
+
+        assert!(plan.fresh.is_empty(), "the next redraw uploads no tile again");
+    }
+
     /// An image upload that fails partway leaves no half-written atlas: the next composite shows the new images
     #[test]
     fn a_failed_image_upload_drops_the_atlas() {

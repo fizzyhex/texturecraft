@@ -132,6 +132,17 @@ impl TileImage {
         bytes
     }
 
+    /// This image for a reader that comes back: the tiles it reads are held here too, so the next one does not read
+    /// them again. A plain clone of an image not read yet reads for itself alone.
+    pub fn shared(&self) -> Self {
+        // A failed read is not handed on: the reader tries again
+        if self.tiles.get().is_some_and(Option::is_none) {
+            return self.clone();
+        }
+        let &Self { width, height, comps, tiles_x, tiles_y, .. } = self;
+        Self { width, height, comps, tiles_x, tiles_y, tiles: Arc::clone(&self.tiles), source: self.source.clone() }
+    }
+
     /// Borrow the resident image, or read it for one operation without filling the shared cache.
     pub fn temporarily_loaded(&self) -> Option<std::borrow::Cow<'_, Self>> {
         if self.is_loaded() {
@@ -828,6 +839,46 @@ mod lazy_tests {
         changed.set(0, 0, &[5, 5]);
         assert!(!changed.same_tiles(&img) && !changed.same_tiles(&before));
         assert!(img.same_tiles(&img.clone()) && !img.same_tiles(&sample()));
+    }
+
+    /// What one shared image reads the others hold, until the image lets go of it; a failed read is not shared
+    #[test]
+    fn a_shared_lazy_image_is_read_once() {
+        use std::sync::atomic::{AtomicUsize, Ordering};
+        let full = sample();
+        let reads = Arc::new(AtomicUsize::new(0));
+        let mut img = lazy_of(&full, &reads);
+
+        let (first, second) = (img.shared(), img.shared());
+
+        assert!(!first.is_loaded());
+        assert_eq!(first, full);
+        assert_eq!(second, full);
+        assert!(img.is_loaded());
+        assert_eq!(reads.load(Ordering::Relaxed), 1);
+
+        let mut changed = img.shared();
+        changed.set(0, 0, &[5, 5]);
+
+        assert_eq!(img, full, "a write stays with the image it is made on");
+        assert!(img.release() > 0);
+        assert!(first.is_loaded() && !img.is_loaded());
+
+        let attempts = Arc::new(AtomicUsize::new(0));
+        let counter = attempts.clone();
+        let failing = TileImage::lazy(
+            64,
+            64,
+            1,
+            1,
+            Arc::new(move || {
+                let first = counter.fetch_add(1, Ordering::Relaxed) == 0;
+                (!first).then(|| vec![Some(Arc::new(vec![7; TILE_AREA]))])
+            }),
+        );
+
+        assert_eq!(failing.get(0, 0)[0], 0);
+        assert_eq!(failing.shared().get(0, 0)[0], 7, "the next reader tries again");
     }
 
     #[test]

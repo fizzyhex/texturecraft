@@ -13,7 +13,8 @@ impl PaintInputs {
             let shared = self.images.iter().position(|known| known.same_tiles(image) && known.comps() == image.comps());
             shared.map_or_else(
                 || {
-                    self.images.push(image.clone());
+                    // A stroke compiles a program a frame: they read a layer of an opened file once between them
+                    self.images.push(image.shared());
                     self.images.len() as u32 - 1
                 },
                 |index| index as u32,

@@ -555,6 +555,8 @@ pub struct GpuLink {
     cpu_padding_pending: bool,
     /// A set the GPU composites waits for its padding map to continue across UV seams
     seam_padding_pending: bool,
+    /// The last composites may have read more layer pixels than a document holds
+    layer_pixels_read: bool,
     bake_scene: BakeSceneLink,
 }
 
@@ -772,6 +774,7 @@ pub(crate) fn init(
         cpu_composite_started: None,
         cpu_padding_pending: false,
         seam_padding_pending: false,
+        layer_pixels_read: false,
         bake_scene: BakeSceneLink::new(jobs),
     })
 }
@@ -1447,6 +1450,9 @@ impl GpuLink {
 
         // Release paint tiles once the material or mask view finishes its last stroke redraw
         out.release_paint_tiles = !session.stroke_active();
+        if !session.stroke_active() && std::mem::take(&mut self.layer_pixels_read) {
+            session.trim_layer_pixels();
+        }
         let gpu_mask = self.plan_gpu_mask(session, aux_map, shift, bake.is_some(), &mut out);
         if !gpu_mask {
             self.plan_gpu_composites(session, shift, interactive, gpu_quick_mask, &mut out, start_ms);
@@ -1458,6 +1464,7 @@ impl GpuLink {
             self.plan_pipeline_warmup(session, &mut out);
         }
         if out.composites.iter().any(|submission| !submission.program.is_neutral()) {
+            self.layer_pixels_read = true;
             self.gpu_composite_in_flight.fetch_add(1, Ordering::AcqRel);
             out.composite_work = Some(CompositeWork { in_flight: self.gpu_composite_in_flight.clone(), started: out.compositor_changed.then_some(start_ms) });
         }
@@ -2507,6 +2514,7 @@ pub(crate) mod tests {
             cpu_composite_started: None,
             cpu_padding_pending: false,
             seam_padding_pending: false,
+            layer_pixels_read: false,
             bake_scene: BakeSceneLink::new(&AppJobs::new(craft::host::default_jobs(), craft::host::Wake::none())),
         }
     }
