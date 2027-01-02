@@ -12,7 +12,7 @@
 //   reproducible builds); either is an empty string when unknown, so source tarballs, wasm and
 //   offline builds still compile. Without the env vars the commit is read when this script runs,
 //   so a local build can show a stale commit; release builds always set the variable.
-// - Windows targets only: embeds the flavor's `assets/app-icon/*.ico` and VERSIONINFO into the exe.
+// - Windows targets only: embeds the flavor's `assets/app-icon/*.ico`, VERSIONINFO and the manifest into the exe.
 //   A missing resource compiler is a warning, so a cross-compile still links, unless
 //   `TEXTURECRAFT_REQUIRE_WINRES=1` (set by packaging/windows/package.ps1) makes it an error.
 
@@ -106,6 +106,18 @@ fn today() -> Option<String> {
     Some(format!("{year:04}-{month:02}-{day:02}"))
 }
 
+/// The segment heap (Windows 10 2004 and later, ignored before). Worker threads planning tiles allocate side by side, which
+/// on the classic heap takes far longer after a large import, likely queueing on its lock.
+const WINDOWS_MANIFEST: &str = r#"<?xml version="1.0" encoding="UTF-8" standalone="yes"?>
+<assembly xmlns="urn:schemas-microsoft-com:asm.v1" manifestVersion="1.0">
+  <application xmlns="urn:schemas-microsoft-com:asm.v3">
+    <windowsSettings>
+      <heapType xmlns="http://schemas.microsoft.com/SMI/2020/WindowsSettings">SegmentHeap</heapType>
+    </windowsSettings>
+  </application>
+</assembly>
+"#;
+
 fn windows_resources(nightly: bool, built_version: &str) {
     let name = std::env::var("CARGO_PKG_NAME").unwrap_or_else(|_| "texturecraft".into());
     let description = if name.ends_with("-cli") {
@@ -122,7 +134,8 @@ fn windows_resources(nightly: bool, built_version: &str) {
         .set("CompanyName", "Learning Machines LLC")
         .set("LegalCopyright", "Copyright (c) the TextureCraft contributors. MIT OR Apache-2.0.")
         .set("OriginalFilename", &format!("{name}.exe"))
-        .set("InternalName", &name);
+        .set("InternalName", &name)
+        .set_manifest(WINDOWS_MANIFEST);
     if nightly {
         // The Launcher checks the PE ProductVersion against the exact feed identity, not FileVersion.
         res.set("ProductVersion", built_version);
