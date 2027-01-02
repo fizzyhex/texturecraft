@@ -9421,6 +9421,45 @@ mod tests {
     }
 
     #[test]
+    fn stacks_a_filter_stopped_reading_are_let_go() {
+        let mut p = Painted::new();
+        p.dab(p.targets[0], (20, 20), 90, 0.4);
+        p.prepare("first");
+        let stacks = p.kept.fields_mut().stacks_mut().len();
+
+        // Strokes below and between the filters replace them one for one, with the fields they were made from
+        let mut held = Vec::new();
+        for stroke in 0..16 {
+            p.dab(p.targets[if stroke % 4 < 2 { 0 } else { 3 }], (40 + 8 * stroke, 20), 30, 0.05 * stroke as f32);
+            p.prepare("stroke");
+            assert_eq!(p.kept.fields_mut().stacks_mut().len(), stacks);
+            held.push(p.kept.fields_mut().bytes());
+        }
+        assert!(held[8..].iter().max() <= held[..8].iter().max(), "{held:?}");
+
+        // Another effect goes in under the filter that reads another channel and an anchor point: its stack is another one
+        let stack = p.f.project.texture_sets[0].stack.clone();
+        let reads = |p: &Painted, id: LayerId| {
+            p.f.project.layers[&id].content_effects.iter().position(|effect| matches!(&effect.kind, EffectKind::Graph { graph, .. } if graph.inputs.len() == 3))
+        };
+        let filter = stack.into_iter().find(|id| reads(&p, *id).is_some()).unwrap();
+        let level = Effect::new(p.f.project.alloc_id(), EffectKind::Filter(Filter::Invert));
+        p.f.project.layer_mut(filter).unwrap().content_effects.insert(0, level);
+        p.prepare("an effect below the filter");
+        assert_eq!(p.kept.fields_mut().stacks_mut().len(), stacks);
+
+        // ... and it stops reading both
+        let index = reads(&p, filter).unwrap();
+        if let EffectKind::Graph { graph, .. } = &mut p.f.project.layer_mut(filter).unwrap().content_effects[index].kind {
+            graph.inputs.retain(|input, _| *input == 0);
+        }
+        p.prepare("fewer inputs");
+        assert!(p.kept.fields_mut().stacks_mut().len() < stacks);
+        p.dab(p.targets[0], (60, 60), 30, 0.2);
+        p.prepare("painted again");
+    }
+
+    #[test]
     fn kept_stacks_count_in_the_cache_and_go_before_its_fields() {
         let mut p = Painted::new();
         p.dab(p.targets[0], (20, 20), 90, 0.4);

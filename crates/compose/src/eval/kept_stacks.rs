@@ -30,6 +30,8 @@ pub(super) struct StackSources {
     key: Key,
     /// The layers read
     tree: BTreeSet<LayerId>,
+    /// Whether the layers below are read: another `tree` by itself, not by an edit.
+    reads_below: bool,
     below: Vec<(FieldKey, Arc<Field>)>,
 }
 
@@ -45,7 +47,7 @@ impl StackSources {
         let key = Key::of(inp, roots, &tree)?;
         let mut below: Vec<_> = below.iter().map(|(key, field)| (*key, field.clone())).collect();
         below.sort_unstable_by_key(|(key, _)| *key);
-        Some(StackSources { key, tree, below })
+        Some(StackSources { key, tree, reads_below, below })
     }
 
     /// Whether the evaluation found every graph it reads: a stack missing one's pixels is not kept.
@@ -120,6 +122,14 @@ impl KeptStacks {
     }
 
     pub(super) fn keep(&mut self, slots: Vec<StackSlot>, sources: StackSources, stacks: &[Arc<StackRegion>]) {
+        // An edit that did more than paint leaves no use for the layer's other stacks made before it. Those still read are
+        // made again in this preparation; those of a filter moved, or of an input it lost, would stay.
+        self.entries.retain(|slot, kept| {
+            slots.iter().all(|new| new.id != slot.id || new.offset != slot.offset)
+                || kept.sources.reads_below != sources.reads_below
+                || kept.sources.key.changed_tiles(&sources.key).is_some()
+        });
+
         let sources = Arc::new(sources);
         for (slot, stack) in slots.into_iter().zip(stacks) {
             self.entries.insert(slot, Kept { sources: sources.clone(), stack: stack.clone() });
@@ -129,6 +139,11 @@ impl KeptStacks {
     /// Keep the stacks of the layers `kept` only.
     pub(crate) fn retain_layers(&mut self, kept: impl Fn(LayerId) -> bool) {
         self.entries.retain(|slot, _| kept(slot.id));
+    }
+
+    #[cfg(test)]
+    pub(crate) fn len(&self) -> usize {
+        self.entries.len()
     }
 
     pub(crate) fn clear(&mut self) {
