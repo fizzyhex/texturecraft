@@ -838,7 +838,7 @@ impl DockPanels<Panel> for Panels<'_> {
     fn body(&mut self, panel: &Panel, ui: &mut Ui, _: &mut BodyCx<'_>) {
         // The viewport is its group's `group_view`
         if *panel != Panel::Viewport {
-            panel_body(self.app, ui, *panel, &self.jumped);
+            crate::panel_rest::body(self.app, ui, *panel, &self.jumped);
         }
     }
 

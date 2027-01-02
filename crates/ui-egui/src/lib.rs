@@ -140,6 +140,7 @@ mod orb_shape;
 pub mod os_window;
 mod paint_release;
 mod paint_section;
+mod panel_rest;
 pub mod parity;
 mod pattern_panel;
 mod pattern_target;
@@ -470,6 +471,8 @@ pub struct TextureCraftApp {
     last_project: Option<u64>,
     /// The Levels and Compare histograms.
     pub(crate) histograms: histogram_cache::Histograms,
+    /// Whether the side panels keep their last drawing in this pass (a stroke runs)
+    pub(crate) panel_rest: panel_rest::PanelRest,
     /// The Levels editors' chosen histogram views, by effect.
     levels_tabs: levels_tab_choices::LevelsTabChoices,
     /// The Layers panel's thumbnails.
@@ -776,6 +779,7 @@ impl TextureCraftApp {
             link_imports: Vec::new(),
             last_project: None,
             histograms: Default::default(),
+            panel_rest: Default::default(),
             levels_tabs: Default::default(),
             layer_thumbs: layers_panel::thumbs::thumbnails(&cc.egui_ctx, texturecraft_engine::compose::cache_budget::LedgerShare::default()),
             layers_view: layers_panel::LayersView::default(),
@@ -951,6 +955,7 @@ impl TextureCraftApp {
             return None;
         }
 
+        self.panel_rest.wake();
         self.ui.prefs.apply_resource_limits();
         #[cfg(not(target_arch = "wasm32"))]
         if id == "material.load"
@@ -1963,6 +1968,7 @@ impl eframe::App for TextureCraftApp {
         self.resume_close_after_stroke(ctx);
         menus::window_intents(self, ctx);
         self.close_path(ctx);
+        panel_rest::follow(self, ctx);
     }
 
     #[cfg_attr(target_arch = "wasm32", allow(unused_variables))]

@@ -196,11 +196,23 @@ fn host_path_refusal(method: &str) -> String {
     format!("`{method}` with a file on this computer is not allowed on this channel: use the file actions in the application window")
 }
 
+/// The methods that only report: a script that polls them during a stroke leaves the side panels at rest
+const READING_METHODS: [&str; 6] = ["ping", "command.list", "debug.frames", "session.inspect", "ui.import.status", "ui.inspect"];
+
+/// Whether a request only reports, leaving everything the panels show as it is
+fn only_reads(method: &str, params: &Value) -> bool {
+    READING_METHODS.contains(&method) || (method == "command.run" && params.get("id").and_then(Value::as_str) == Some("edit.history"))
+}
+
 /// One request: the library's methods whose reply waits (synthetic input, dialog confirms, access
 /// trees, screenshots) first, then the app's table through [`handle_agent`] for an agent and
 /// [`handle`] for the person's channel.
 pub(crate) fn dispatch(app: &mut TextureCraftApp, ctx: &egui::Context, req: &ControlRequest, scope: &Scope) -> Reply {
     let (method, params) = (req.method.as_str(), &req.params);
+    if !only_reads(method, params) {
+        app.panel_rest.wake();
+    }
+
     if scope.held() && names_host_paths(method, params) {
         return Reply::from_result(Err(host_path_refusal(method)));
     }

@@ -328,6 +328,7 @@ pub fn invoke(app: &mut TextureCraftApp, ctx: &egui::Context, id: &str) {
     if crate::import_ui::active(app) && id != "ui.quit" {
         return;
     }
+    app.panel_rest.wake();
 
     // An undo ends a held gizmo drag first, so the drag's step is not undone half-made
     if matches!(id, "edit.undo" | "edit.redo") {
